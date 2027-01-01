@@ -60,7 +60,7 @@ for a in args:
 
 ucrt_inc = sorted(glob.glob(os.path.join(x, "sdk", "include", "*", "ucrt")))
 sdk_root = os.path.dirname(ucrt_inc[-1]) if ucrt_inc else os.path.join(x, "sdk", "include")
-shim = os.path.join(x, "static-shim")
+shim = os.environ.get("XWIN_SHIM") or os.path.expanduser("~/.local/xwin-shim")
 need_shim = not all(os.path.isfile(os.path.join(shim, n)) for n in ("msvcrt.lib", "vcruntime.lib", "ucrt.lib"))
 if need_shim:
     os.makedirs(shim, exist_ok=True)

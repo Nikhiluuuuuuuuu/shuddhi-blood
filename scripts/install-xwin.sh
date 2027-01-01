@@ -31,7 +31,4 @@ if [ ! -d "$MOUNT/crt/lib/x86_64" ]; then
     sudo mount --bind "$DEST" "$MOUNT" || true
   fi
 fi
-if [ -d "$MOUNT/crt/lib/x86_64" ] && [ ! -e "$MOUNT/static-shim" ]; then
-  sudo -n mkdir -p "$MOUNT/static-shim" 2>/dev/null || mkdir -p "$MOUNT/static-shim" 2>/dev/null || true
-fi
 echo "xwin ready at $DEST (mounted at $MOUNT)"

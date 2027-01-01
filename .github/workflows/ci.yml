@@ -84,10 +84,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld zip unzip pkg-config \
+            zip unzip pkg-config gpg \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
             libxcb-randr0-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
             libdbus-1-dev libvulkan-dev
+      - name: Install Clang 21 (C23 #embed support for Blood's ui package)
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
+          sudo apt-get update
+          sudo apt-get install -y clang-21 lld-21
+          sudo ln -sf /usr/lib/llvm-21/bin/clang /usr/local/bin/clang
+          clang --version | head -1
       - name: Install wgpu-native v29 (Linux arm64 GUI renderer)
         run: ./scripts/install-wgpu-linux.sh
       - name: Install Blood ${{ env.BLOOD_VERSION }}
