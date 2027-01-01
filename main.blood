@@ -511,6 +511,14 @@ fn sh_cli() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         return 0u8
     }
     let cmd: str = args[0].clone()
+    if cmd == "--version" || cmd == "-V" {
+        sh_write("shuddhi ${SH_VERSION}\n")
+        return 0u8
+    }
+    if cmd == "--help" || cmd == "-h" {
+        sh_write(sh_help_text())
+        return 0u8
+    }
     let preset: Preset = .Balanced
     let json: bool = false
     let color: bool = false
