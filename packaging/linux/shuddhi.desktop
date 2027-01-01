@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Shuddhi
+GenericName=Link Purifier
+Comment=Strip trackers and unwrap redirects — privately, on your device
+Exec=shuddhi
+Icon=shuddhi
+Terminal=false
+Categories=Utility;Network;Security;
+Keywords=url;privacy;tracker;cleaner;redirect;utm;shuddhi;blood;
+StartupNotify=true
+StartupWMClass=shuddhi

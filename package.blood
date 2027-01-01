@@ -1,8 +1,8 @@
-/// Shuddhi in Blood — the fast, zero-dependency URL purifier engine and CLI.
-/// Core engine lives in `core/` (namespace `shuddhi`), entry `shuddhi.main`.
+/// Shuddhi — the fast, zero-dependency URL purifier engine (namespace `shuddhi`).
+/// The desktop application lives in `app/` (`shuddhi.app.main`) and drives this
+/// engine directly; there is no command-line front end.
 Package {
     name: "shuddhi"
-    version: "0.6.1"
-    entry: "shuddhi.main"
+    version: "0.7.0"
     caps: [.Stdio, .Fs, .Env]
 }

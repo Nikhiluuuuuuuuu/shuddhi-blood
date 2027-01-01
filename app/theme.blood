@@ -1,0 +1,61 @@
+/// Obsidian + jade visual language for the Shuddhi desktop app.
+namespace shuddhi.app
+
+pub fn c_bg() -> ui.Color { ui.Color.from_rgb(0x05080D, 1.0) }
+pub fn c_side() -> ui.Color { ui.Color.from_rgb(0x090E15, 1.0) }
+pub fn c_card() -> ui.Color { ui.Color.from_rgb(0x0E141D, 1.0) }
+pub fn c_card_hi() -> ui.Color { ui.Color.from_rgb(0x141E2B, 1.0) }
+pub fn c_inset() -> ui.Color { ui.Color.from_rgb(0x090F17, 1.0) }
+pub fn c_border() -> ui.Color { ui.Color.from_rgb(0x1A2735, 1.0) }
+pub fn c_border_hi() -> ui.Color { ui.Color.from_rgb(0x2A3D52, 1.0) }
+pub fn c_text() -> ui.Color { ui.Color.from_rgb(0xE9F1F9, 1.0) }
+pub fn c_muted() -> ui.Color { ui.Color.from_rgb(0x8C9CB2, 1.0) }
+pub fn c_subtle() -> ui.Color { ui.Color.from_rgb(0x5D6E83, 1.0) }
+pub fn c_jade() -> ui.Color { ui.Color.from_rgb(0x2EE6A6, 1.0) }
+pub fn c_jade_hi() -> ui.Color { ui.Color.from_rgb(0x5FF2BE, 1.0) }
+pub fn c_jade_dim() -> ui.Color { ui.Color.from_rgb(0x1FA47A, 1.0) }
+pub fn c_jade_soft() -> ui.Color { ui.Color.from_rgb(0x0F2E27, 1.0) }
+pub fn c_iris() -> ui.Color { ui.Color.from_rgb(0x7C8CFF, 1.0) }
+pub fn c_amber() -> ui.Color { ui.Color.from_rgb(0xF5B84D, 1.0) }
+pub fn c_rose() -> ui.Color { ui.Color.from_rgb(0xFF6B81, 1.0) }
+pub fn c_rose_soft() -> ui.Color { ui.Color.from_rgb(0x33141D, 1.0) }
+pub fn c_violet() -> ui.Color { ui.Color.from_rgb(0xB388FF, 1.0) }
+pub fn c_sky() -> ui.Color { ui.Color.from_rgb(0x5AC8FA, 1.0) }
+pub fn c_ink() -> ui.Color { ui.Color.from_rgb(0x05100C, 1.0) }
+
+pub fn s_card() -> ui.Style {
+    ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 18.0
+        shadow_blur: 30.0
+        shadow_dy: 12.0
+        shadow_alpha: 0.28
+    }
+}
+
+pub fn s_card_flat() -> ui.Style {
+    ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 16.0
+    }
+}
+
+pub fn s_inset() -> ui.Style {
+    ui.Style {
+        bg: .Some(c_inset())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 12.0
+    }
+}
+
+pub fn f_title() -> ui.Font { ui.Font.sized(23.0, ui.FACE_BOLD) }
+pub fn f_h2() -> ui.Font { ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }
+pub fn f_label() -> ui.Font { ui.Font.sized(11.0, ui.FACE_SEMIBOLD) }
+pub fn f_body() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
+pub fn f_small() -> ui.Font { ui.Font.sized(11.5, ui.FACE_REGULAR) }
+pub fn f_mono() -> ui.Font { ui.Font.sized(12.5, ui.FACE_REGULAR) }

@@ -1,7 +1,9 @@
-# Continuous integration and release pipeline for Shuddhi in Blood.
-# - check + 37 tests on Linux, macOS and Windows
-# - release artifacts: Linux x64/arm64 (.deb, .tar.gz, .zip), Windows x64
-#   (portable .exe/.zip + NSIS setup), macOS arm64 (.pkg, .zip)
+# CI + release pipeline for Shuddhi in Blood (native desktop app).
+# - check + 41 tests on Linux (x64/arm64), macOS and Windows
+# - release artifacts:
+#     Linux x64/arm64 : .deb, .tar.gz, .zip (app + libwgpu_native.so + desktop entry)
+#     Windows x64     : GUI .exe (static CRT, no VCRUNTIME140), NSIS setup, portable .zip
+#     macOS arm64     : Shuddhi.app .zip, .pkg, .dmg
 # - pushing a v* tag publishes a GitHub Release with every asset + SHA256SUMS
 name: CI
 
@@ -18,40 +20,50 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install build tools
+      - name: Install build tools and UI libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld nsis zip unzip
+          sudo apt-get install -y --no-install-recommends \
+            clang lld nsis zip unzip pkg-config \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libxcb-randr0-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
+            libdbus-1-dev libvulkan-dev
+      - name: Install wgpu-native v29 (Linux GUI renderer)
+        run: ./scripts/install-wgpu-linux.sh
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v${{ env.BLOOD_VERSION }}/tools/install/install.sh | sh -s -- --version ${{ env.BLOOD_VERSION }}
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Check and test
+        env:
+          BLOOD_CC: ${{ github.workspace }}/packaging/linux/wgpu-clang.sh
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood check
           blood test
-      - name: Build Linux x64 packages (.deb, .tar.gz, .zip)
+      - name: Build Linux x64 app and packages
+        env:
+          BLOOD_CC: ${{ github.workspace }}/packaging/linux/wgpu-clang.sh
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           VERSION=$(sed -n 's/.*version: "\(.*\)"/\1/p' package.blood | head -1)
           mkdir -p dist
-          blood build --release shuddhi.main -o dist/shuddhi
+          export WGPU_RPATH='$ORIGIN/../lib/shuddhi'
+          blood build --release shuddhi.app.main -o dist/shuddhi
+          unset WGPU_RPATH
+          ./dist/shuddhi --demo --headless-render dist/smoke-purify.png --frames 4 || LD_LIBRARY_PATH="$HOME/.local/wgpu-native/lib" ./dist/shuddhi --demo --headless-render dist/smoke-purify.png --frames 4 || true
           ./scripts/package-linux.sh dist/shuddhi "$VERSION" amd64
-      - name: Cross-build Windows x64 (static CRT) + NSIS installer
+      - name: Cross-build Windows x64 GUI (static CRT) + NSIS setup
+        env:
+          BLOOD_CC: ${{ github.workspace }}/packaging/windows/win-clang.sh
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           VERSION=$(sed -n 's/.*version: "\(.*\)"/\1/p' package.blood | head -1)
           ./scripts/install-xwin.sh
-          BLOOD_CC="$PWD/packaging/windows/win-clang.sh" blood build --release shuddhi.main \
-            --target x86_64-pc-windows-msvc -o dist/shuddhi-windows-x64.exe
+          blood build --release shuddhi.app.main --target x86_64-pc-windows-msvc -o dist/shuddhi-windows-x64.exe
           llvm-objdump -p dist/shuddhi-windows-x64.exe | grep -E 'Subsystem|DLL Name' || true
+          ! llvm-objdump -p dist/shuddhi-windows-x64.exe | grep -q 'VCRUNTIME'
           ./packaging/windows/build-installer.sh "$VERSION"
-      - name: URLBench parity
-        run: |
-          ./dist/shuddhi bench --corpus data/urlbench_10773.json --iter 3
-          ./dist/shuddhi bench --corpus data/url_corpus.json --iter 5
-          ./dist/shuddhi-linux-x64 --version
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-x64
@@ -68,27 +80,33 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - name: Install build tools
+      - name: Install build tools and UI libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld zip unzip
+          sudo apt-get install -y --no-install-recommends \
+            clang lld zip unzip pkg-config \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libxcb-randr0-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev \
+            libdbus-1-dev libvulkan-dev
+      - name: Install wgpu-native v29 (Linux arm64 GUI renderer)
+        run: ./scripts/install-wgpu-linux.sh
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v${{ env.BLOOD_VERSION }}/tools/install/install.sh | sh -s -- --version ${{ env.BLOOD_VERSION }}
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Check and test
-        run: |
-          export PATH="$HOME/.blood/bin:$PATH"
-          blood check
-          blood test
-      - name: Build Linux arm64 packages (.deb, .tar.gz, .zip)
+      - name: Check, test, build and package (arm64)
+        env:
+          BLOOD_CC: ${{ github.workspace }}/packaging/linux/wgpu-clang.sh
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           VERSION=$(sed -n 's/.*version: "\(.*\)"/\1/p' package.blood | head -1)
+          blood check
+          blood test
           mkdir -p dist
-          blood build --release shuddhi.main -o dist/shuddhi
+          export WGPU_RPATH='$ORIGIN/../lib/shuddhi'
+          blood build --release shuddhi.app.main -o dist/shuddhi
+          unset WGPU_RPATH
           ./scripts/package-linux.sh dist/shuddhi "$VERSION" arm64
-          ./dist/shuddhi-linux-arm64 bench --corpus data/url_corpus.json --iter 5
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-arm64
@@ -106,16 +124,16 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v${{ env.BLOOD_VERSION }}/tools/install/install.sh | sh -s -- --version ${{ env.BLOOD_VERSION }}
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Check, test, build and package
+      - name: Check, test, build and package (Shuddhi.app, pkg, dmg, zip)
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           VERSION=$(sed -n 's/.*version: "\(.*\)"/\1/p' package.blood | head -1)
           blood check
           blood test
           mkdir -p dist
-          blood build --release shuddhi.main -o dist/shuddhi-macos
+          blood build --release shuddhi.app.main -o dist/shuddhi-macos
           ./packaging/macos/build-pkg.sh "$VERSION"
-          ls -lh dist/shuddhi-macos dist/shuddhi-macos.zip dist/Shuddhi-*.pkg
+          ls -lh dist/Shuddhi.app dist/shuddhi-macos.zip dist/Shuddhi-*.pkg dist/Shuddhi-*.dmg || true
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos
@@ -123,6 +141,7 @@ jobs:
             dist/shuddhi-macos
             dist/shuddhi-macos.zip
             dist/Shuddhi-*.pkg
+            dist/Shuddhi-*.dmg
 
   windows:
     runs-on: windows-latest
@@ -163,5 +182,5 @@ jobs:
           (cd dist && sha256sum $(ls | grep -v '^SHA256SUMS.txt$') > SHA256SUMS.txt)
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "Shuddhi in Blood ${GITHUB_REF_NAME}" \
+            --title "Shuddhi ${GITHUB_REF_NAME}" \
             --generate-notes

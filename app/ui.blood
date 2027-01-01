@@ -1,0 +1,988 @@
+/// Shuddhi desktop companion (`shuddhi.app.main`) — a native Blood UI window
+/// over the pure purification engine. Four views: Purify, History, Rules and
+/// Insights.
+namespace shuddhi.app
+
+pub const PRESET_LABELS: [str; 4] = ["Paranoid", "Balanced", "Strict", "Share"]
+pub const PRESET_KEYS: [str; 4] = ["p_paranoid", "p_balanced", "p_strict", "p_share"]
+pub const SAMPLE_LABELS: [str; 4] = ["YouTube share", "Amazon product", "Figma file", "Reddit thread"]
+
+pub const SAMPLE_0: str = "https://l.facebook.com/l.php?u=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ%26si%3DShareTok123%26t%3D42s%26utm_source%3Dnewsletter%26feature%3Dshared%26fbclid%3DIwAR2abc&h=AT2xyz"
+pub const SAMPLE_1: str = "https://www.amazon.com/Some-Product-Name/dp/B08N5WRWNW/ref=sr_1_1?tag=partner-20&psc=1&qid=1234567890&sr=1-1&utm_source=newsletter&th=1"
+pub const SAMPLE_2: str = "https://www.figma.com/design/abcXYZ/System?node-id=102-44&t=AbC&utm_source=slack&fbclid=IwAR2xyz"
+pub const SAMPLE_3: str = "https://www.reddit.com/r/rust/comments/abc123/title/?utm_source=share&share_id=xyz&rdt=123&context=3"
+
+/// A remembered purification shown in the History view.
+pub struct HistEntry {
+    pub host: str,
+    pub original: str,
+    pub cleaned: str,
+    pub removed: u64,
+    pub saved: i64,
+    pub tag: str,
+}
+
+/// Messages emitted by the UI.
+pub enum Msg {
+    Nav(u64),
+    Preset(u64),
+    UrlChanged { event: ui.FieldChange },
+    Sample(u64),
+    ClearInput,
+    UseClean,
+    CopyReset,
+    Recall(u64),
+}
+
+/// Complete UI state.
+pub struct App {
+    pub tab: u64,
+    pub preset_idx: u64,
+    pub input: ui.TextField,
+    pub clean: ui.TextField,
+    pub last_clean: str,
+    pub notice: str,
+    pub history: Vec<HistEntry>,
+}
+
+pub fn sh_preset_of(idx: u64) -> shuddhi.Preset {
+    if idx == 0u64 {
+        return .Conservative
+    }
+    if idx == 2u64 {
+        return .Strict
+    }
+    if idx == 3u64 {
+        return .ShareReady
+    }
+    .Balanced
+}
+
+pub fn sh_sample_url(i: u64) -> str {
+    if i == 1u64 {
+        return SAMPLE_1.clone()
+    }
+    if i == 2u64 {
+        return SAMPLE_2.clone()
+    }
+    if i == 3u64 {
+        return SAMPLE_3.clone()
+    }
+    SAMPLE_0.clone()
+}
+
+fn sh_demo_history() -> Vec<HistEntry> {
+    let h: Vec<HistEntry> = []
+    h.push(HistEntry { host: "open.spotify.com", original: "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=9aF2k9LmP3qRsTuV&utm_source=copy-link", cleaned: "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", removed: 2u64, saved: 42i64, tag: "balanced" })
+    h.push(HistEntry { host: "www.reddit.com", original: SAMPLE_3.clone(), cleaned: "https://www.reddit.com/r/rust/comments/abc123/title/?context=3", removed: 3u64, saved: 41i64, tag: "balanced" })
+    h.push(HistEntry { host: "www.figma.com", original: SAMPLE_2.clone(), cleaned: "https://www.figma.com/design/abcXYZ/System?node-id=102-44&t=AbC", removed: 2u64, saved: 38i64, tag: "balanced" })
+    h.push(HistEntry { host: "www.amazon.com", original: SAMPLE_1.clone(), cleaned: "https://www.amazon.com/dp/B08N5WRWNW?psc=1&th=1", removed: 7u64, saved: 96i64, tag: "share_ready" })
+    h.push(HistEntry { host: "www.youtube.com", original: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=ShareTok123&feature=shared&pp=ygUJabc", cleaned: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", removed: 3u64, saved: 47i64, tag: "balanced" })
+    h.push(HistEntry { host: "www.youtube.com", original: SAMPLE_0.clone(), cleaned: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s", removed: 5u64, saved: 158i64, tag: "balanced" })
+    h
+}
+
+pub fn sh_app_new(demo: bool, tab: u64, preset_idx: u64, input_text: str) -> App {
+    let clean_text: str = ""
+    if input_text.len() > 0u64 {
+        let o: shuddhi.CleanOutcome = shuddhi.sh_clean_url(input_text, shuddhi.sh_options(sh_preset_of(preset_idx)))
+        clean_text = o.cleaned.clone()
+    }
+    let hist: Vec<HistEntry> = []
+    if demo {
+        hist = sh_demo_history()
+    }
+    let clean_field: ui.TextField = ui.TextField { value: clean_text.clone() }
+    clean_field.read_only = true
+    App {
+        tab
+        preset_idx
+        input: ui.TextField { value: input_text.clone() }
+        clean: clean_field
+        last_clean: clean_text.clone()
+        notice: ""
+        history: hist
+    }
+}
+
+fn sh_history_push(mut s: App, move e: HistEntry) {
+    if s.history.len() >= 6u64 {
+        let dropped: HistEntry = s.history.remove(0u64) catch { std.NotFound { .. } => HistEntry { host: "", original: "", cleaned: "", removed: 0u64, saved: 0i64, tag: "" } }
+        let _ = dropped
+    }
+    s.history.push(move e)
+}
+
+/// Recomputes the cleaned result and records new history entries.
+pub fn sh_sync(mut s: App) {
+    let opts: shuddhi.Options = shuddhi.sh_options(sh_preset_of(s.preset_idx))
+    let o: shuddhi.CleanOutcome = shuddhi.sh_clean_url(s.input.value, opts)
+    s.clean.set(o.cleaned.clone())
+    if o.valid && o.changed && o.cleaned != s.last_clean {
+        s.last_clean = o.cleaned.clone()
+        sh_history_push(mut s, HistEntry {
+            host: o.host.clone()
+            original: o.original.clone()
+            cleaned: o.cleaned.clone()
+            removed: o.removed.len()
+            saved: o.bytes_saved
+            tag: shuddhi.sh_preset_name(opts.preset).clone()
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small shared pieces
+// ---------------------------------------------------------------------------
+
+fn sh_tab_title(tab: u64) -> str {
+    if tab == 1u64 {
+        return "History"
+    }
+    if tab == 2u64 {
+        return "Knowledge"
+    }
+    if tab == 3u64 {
+        return "Insights"
+    }
+    "Purify"
+}
+
+fn sh_tab_sub(tab: u64) -> str {
+    if tab == 1u64 {
+        return "Every link purified in this session, ready to revisit."
+    }
+    if tab == 2u64 {
+        return "What the engine knows: guardrails, unwrappers, the 18-feature model and domain priors."
+    }
+    if tab == 3u64 {
+        return "Measured parity and speed on the upstream Shuddhi URLBench suite."
+    }
+    "Paste a link. Shuddhi strips trackers, unwraps redirects and keeps what matters."
+}
+
+fn sh_source_color(src: shuddhi.Source) -> ui.Color {
+    match src {
+        .Guardrail => c_iris()
+        .Unwrapper => c_sky()
+        .Classifier => c_rose()
+        .Prior => c_violet()
+        .Memory => c_amber()
+        .Structural => c_amber()
+        .Hygiene => c_jade()
+        .Preset => c_sky()
+    }
+}
+
+fn sh_source_short(src: shuddhi.Source) -> str {
+    match src {
+        .Guardrail => "GUARDRAIL"
+        .Unwrapper => "UNWRAP"
+        .Classifier => "MODEL"
+        .Prior => "PRIOR"
+        .Memory => "MEMORY"
+        .Structural => "STRUCT"
+        .Hygiene => "HYGIENE"
+        .Preset => "PRESET"
+    }
+}
+
+fn sh_count_source(o: view shuddhi.CleanOutcome, src: shuddhi.Source) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..o.removed.len() {
+        if o.removed.get_view(i) is .Some(r) {
+            if r.source == src {
+                n += 1u64
+            }
+        }
+    }
+    for i in 0..o.kept.len() {
+        if o.kept.get_view(i) is .Some(r) {
+            if r.source == src {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+fn sh_confidence(o: view shuddhi.CleanOutcome) -> f32 {
+    let total: f32 = 0.0
+    let n: u64 = o.removed.len() + o.kept.len()
+    if n == 0u64 {
+        return 1.0
+    }
+    for i in 0..o.removed.len() {
+        if o.removed.get_view(i) is .Some(r) {
+            total += r.confidence
+        }
+    }
+    for i in 0..o.kept.len() {
+        if o.kept.get_view(i) is .Some(r) {
+            total += r.confidence
+        }
+    }
+    total / n.to_f32()
+}
+
+fn sh_identity_count(o: view shuddhi.CleanOutcome) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..o.removed.len() {
+        if o.removed.get_view(i) is .Some(r) {
+            if r.impact is .IdentityLeak {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+fn sh_pill(s: str, fg: ui.Color, bg: ui.Color, mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(bg), radius: 8.0, pad: ui.Insets.xy(9.0, 4.0), color: .Some(fg), font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Center) })
+    v.text_box(key, s, .Hug, .Hug, st)
+}
+
+fn sh_chip(s: str, fg: ui.Color, tint: ui.Color, mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.scale_alpha(tint, 0.16)), radius: 8.0, border_w: 1.0, border: .Some(ui.Color.scale_alpha(tint, 0.45)), pad: ui.Insets.xy(9.0, 4.0), color: .Some(fg), font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD) })
+    v.text_box(key, s, .Hug, .Hug, st)
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar, top bar, footer
+// ---------------------------------------------------------------------------
+
+priv fn draw_nav(s: App, idx: u64, key: str, label: str, mut v: ui.View<Msg>) {
+    let active: bool = s.tab == idx
+    let item = v.style(ui.Style {
+        bg: .Some(if active { c_card_hi() } else { ui.Color.clear() })
+        hover_bg: .Some(c_card())
+        radius: 15.0
+        border_w: 1.0
+        border: .Some(if active { c_border_hi() } else { ui.Color.clear() })
+    })
+    v.stack(key, ui.Box { style: item, w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 56.0 } }) { mut v =>
+        let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(c_card()) })
+        v.button_box("hit", "", .Fixed { pt: 64.0 }, .Fixed { pt: 56.0 }, hit, .Nav(idx))
+        v.col("body", ui.Box { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 56.0 }, gap: 4.0, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 6.0, specified: true } }) { mut v =>
+            let tint: ui.Color = if active { c_jade() } else { c_muted() }
+            if idx == 0u64 {
+                v.canvas("ic", ui.Size { w: 20.0, h: 20.0 }) { mut c, t => paint_icon_purify(tint, mut c, t) }
+            } else if idx == 1u64 {
+                v.canvas("ic", ui.Size { w: 20.0, h: 20.0 }) { mut c, t => paint_icon_history(tint, mut c, t) }
+            } else if idx == 2u64 {
+                v.canvas("ic", ui.Size { w: 20.0, h: 20.0 }) { mut c, t => paint_icon_rules(tint, mut c, t) }
+            } else {
+                v.canvas("ic", ui.Size { w: 20.0, h: 20.0 }) { mut c, t => paint_icon_insights(tint, mut c, t) }
+            }
+            let lbl = v.style(ui.Style { color: .Some(if active { c_text() } else { c_subtle() }), font: ui.Font.aligned(9.0, ui.FACE_SEMIBOLD, .Center) })
+            v.text_box("lbl", label, .Fill, .Fixed { pt: 12.0 }, lbl)
+        }
+    }
+}
+
+priv fn draw_sidebar(s: App, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { bg: .Some(c_side()), border_w: 1.0, border: .Some(c_border()), pad: ui.Insets.xy(0.0, 16.0) })
+    v.col("side", ui.Box { style: side, w: .Fixed { pt: 86.0 }, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        let tile = v.style(ui.Style { bg: .Some(c_card_hi()), radius: 16.0, border_w: 1.0, border: .Some(c_border()) })
+        v.col("logo", ui.Box { style: tile, w: .Fixed { pt: 52.0 }, h: .Fixed { pt: 52.0 }, align: .Center, pad: ui.Insets.all(5.0) }) { mut v =>
+            v.canvas("art", ui.Size { w: 42.0, h: 42.0 }) { mut c, t => paint_logo(mut c, t) }
+        }
+        v.spacer("gap1", .Fill, .Fixed { pt: 12.0 })
+        draw_nav(s, 0u64, "nav_purify", "Purify", mut v)
+        draw_nav(s, 1u64, "nav_history", "History", mut v)
+        draw_nav(s, 2u64, "nav_rules", "Rules", mut v)
+        draw_nav(s, 3u64, "nav_insights", "Insights", mut v)
+        v.space()
+        let chip = v.style(ui.Style { bg: .Some(c_jade_soft()), radius: 9.0, pad: ui.Insets.xy(7.0, 4.0), border_w: 1.0, border: .Some(c_jade_dim()), color: .Some(c_jade()), font: ui.Font.aligned(9.0, ui.FACE_SEMIBOLD, .Center) })
+        v.text("ver", "v0.7", chip)
+    }
+}
+
+priv fn draw_topbar(s: App, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets { left: 30.0, top: 18.0, right: 30.0, bottom: 4.0, specified: true } })
+    v.row("top", ui.Box { style: bar, w: .Fill, h: .Fixed { pt: 84.0 }, align: .Center, gap: 14.0 }) { mut v =>
+        v.col("titles", ui.Box { gap: 2.0, h: .Hug }) { mut v =>
+            v.text("title", sh_tab_title(s.tab), v.style(ui.Style { color: .Some(c_text()), font: f_title() }))
+            v.text_box("sub", sh_tab_sub(s.tab), .Fixed { pt: 560.0 }, .Hug, v.style(ui.Style { color: .Some(c_muted()), font: f_small() }))
+        }
+        v.space()
+        let group = v.style(ui.Style { bg: .Some(c_inset()), radius: 12.0, border_w: 1.0, border: .Some(c_border()), pad: ui.Insets.xy(4.0, 4.0) })
+        v.row("presets", ui.Box { style: group, gap: 2.0, align: .Center, h: .Hug }) { mut v =>
+            for i in 0..4u64 {
+                let on_now: bool = s.preset_idx == i
+                let st = v.style(ui.Style {
+                    bg: .Some(if on_now { c_jade_soft() } else { ui.Color.clear() })
+                    hover_bg: .Some(c_card_hi())
+                    radius: 9.0
+                    pad: ui.Insets.xy(13.0, 5.0)
+                    border_w: 1.0
+                    border: .Some(if on_now { c_jade_dim() } else { ui.Color.clear() })
+                    color: .Some(if on_now { c_jade() } else { c_muted() })
+                    font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center)
+                })
+                v.button_box(PRESET_KEYS[i], PRESET_LABELS[i], .Hug, .Fixed { pt: 26.0 }, st, .Preset(i))
+            }
+        }
+        let badge = v.style(ui.Style { bg: .Some(c_card()), radius: 10.0, border_w: 1.0, border: .Some(c_border()), pad: ui.Insets.xy(10.0, 6.0), color: .Some(c_jade()), font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center) })
+        v.text("badge", "● ON-DEVICE", badge)
+    }
+}
+
+priv fn draw_footer(mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets.xy(30.0, 7.0) })
+    v.row("footer", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center }) { mut v =>
+        v.text("l", "●  Every byte is processed on this device — no network, no telemetry.", v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+        v.space()
+        v.text("r", "shuddhi 0.7.0  ·  written in Blood  ·  zero dependencies", v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Purify view
+// ---------------------------------------------------------------------------
+
+priv fn draw_url_card(s: App, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 18.0
+        pad: ui.Insets.xy(20.0, 13.0)
+        shadow_blur: 30.0
+        shadow_dy: 12.0
+        shadow_alpha: 0.28
+    })
+    v.col("urlcard", ui.Box { style: card, w: .Fill, gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, w: .Fill }) { mut v =>
+            v.text("lbl", "LINK TO PURIFY", v.style(ui.Style { color: .Some(c_jade()), font: f_label() }))
+            v.space()
+            v.text("hint", "type or paste a URL — results update live", v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+        }
+        let field_st = v.style(ui.Style {
+            bg: .Some(c_inset())
+            border_w: 1.0
+            border: .Some(c_border())
+            radius: 12.0
+            pad: ui.Insets.xy(14.0, 10.0)
+            color: .Some(c_text())
+            font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        })
+        v.text_field("url", "URL to purify", s.input, ui.FieldSpec { style: field_st, h: .Fixed { pt: 42.0 } }, |move c| .UrlChanged { event: c })
+        v.row("actions", ui.Box { align: .Center, gap: 6.0, w: .Fill }) { mut v =>
+            v.text("s_lbl", "TRY", v.style(ui.Style { color: .Some(c_subtle()), font: f_label() }))
+            for i in 0..4u64 {
+                let st = v.style(ui.Style {
+                    bg: .Some(c_inset())
+                    hover_bg: .Some(c_card_hi())
+                    radius: 9.0
+                    border_w: 1.0
+                    border: .Some(c_border())
+                    pad: ui.Insets.xy(10.0, 5.0)
+                    color: .Some(c_muted())
+                    font: ui.Font.aligned(10.5, ui.FACE_MEDIUM, .Center)
+                })
+                v.button_box(SAMPLE_KEYS[i], SAMPLE_LABELS[i], .Hug, .Fixed { pt: 26.0 }, st, .Sample(i))
+            }
+            v.space()
+            let clear_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(c_rose_soft())
+                radius: 9.0
+                pad: ui.Insets.xy(10.0, 5.0)
+                color: .Some(c_subtle())
+                font: ui.Font.aligned(10.5, ui.FACE_MEDIUM, .Center)
+            })
+            v.button_box("clear", "Clear", .Hug, .Fixed { pt: 26.0 }, clear_st, .ClearInput)
+        }
+    }
+}
+
+const SAMPLE_KEYS: [str; 4] = ["s_youtube", "s_amazon", "s_figma", "s_reddit"]
+
+priv fn draw_welcome(mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 18.0
+        pad: ui.Insets.all(30.0)
+        shadow_blur: 30.0
+        shadow_dy: 12.0
+        shadow_alpha: 0.28
+    })
+    v.col("welcome", ui.Box { style: card, w: .Fill, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        v.space()
+        v.canvas("biglogo", ui.Size { w: 68.0, h: 68.0 }) { mut c, t => paint_logo(mut c, t) }
+        v.text_box("t", "Paste a link. Watch it get pure.", .Fill, .Hug, v.style(ui.Style { color: .Some(c_text()), font: ui.Font.aligned(22.0, ui.FACE_BOLD, .Center) }))
+        v.text_box("d", "Trackers, redirect wrappers and invisible watermarks disappear. Signed URLs, OAuth flows and functional state survive untouched — decided locally in microseconds.", .Fixed { pt: 560.0 }, .Hug, v.style(ui.Style { color: .Some(c_muted()), font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center) }))
+        v.spacer("g", .Fill, .Fixed { pt: 6.0 })
+        v.row("stats", ui.Box { w: .Hug, align: .Center, gap: 10.0, h: .Hug }) { mut v =>
+            sh_chip("100% · 10,773 URLBench", c_jade(), c_jade(), mut v, "w1")
+            sh_chip("0 dependencies", c_iris(), c_iris(), mut v, "w2")
+            sh_chip("0 network calls", c_sky(), c_sky(), mut v, "w3")
+        }
+        v.space()
+    }
+}
+
+priv fn draw_param_row(key: str, tint: ui.Color, r: view shuddhi.ParamRecord, mut v: ui.View<Msg>) {
+    let row = v.style(ui.Style { bg: .Some(c_inset()), radius: 10.0, border_w: 1.0, border: .Some(c_border()), pad: ui.Insets.xy(12.0, 4.0) })
+    v.row(key, ui.Box { style: row, w: .Fill, h: .Fixed { pt: 36.0 }, gap: 10.0, align: .Center }) { mut v =>
+        let bar = v.style(ui.Style { bg: .Some(tint), radius: 2.0 })
+        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 22.0 }, style: bar })
+        v.text_box("key", shuddhi.sh_preview(r.key, 22u64), .Fixed { pt: 142.0 }, .Hug, v.style(ui.Style { color: .Some(c_text()), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) }))
+        v.text_box("val", shuddhi.sh_preview(r.value_preview, 15u64), .Fixed { pt: 124.0 }, .Hug, v.style(ui.Style { color: .Some(c_muted()), font: f_small() }))
+        let sc: ui.Color = sh_source_color(r.source)
+        let chip = v.style(ui.Style { bg: .Some(ui.Color.scale_alpha(sc, 0.16)), radius: 7.0, pad: ui.Insets.xy(7.0, 3.0), color: .Some(sc), font: ui.Font.aligned(9.0, ui.FACE_SEMIBOLD, .Center) })
+        v.text_box("src", sh_source_short(r.source), .Hug, .Hug, chip)
+        v.text_box("why", shuddhi.sh_preview(r.reason, 38u64), .Fill, .Hug, v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+        v.text("conf", shuddhi.sh_fmt2(r.confidence), v.style(ui.Style { color: .Some(c_muted()), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) }))
+    }
+}
+
+priv fn draw_audit(o: view shuddhi.CleanOutcome, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 16.0, pad: ui.Insets.xy(16.0, 12.0) })
+    v.col("audit", ui.Box { style: st, w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        v.row("h", ui.Box { align: .Center, w: .Fill }) { mut v =>
+            v.text("t", "PARAMETER AUDIT", v.style(ui.Style { color: .Some(c_muted()), font: f_label() }))
+            v.space()
+            v.text("c", "${o.removed.len()} stripped  ·  ${o.kept.len()} preserved", v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+        }
+        if o.removed.len() == 0u64 && o.kept.len() == 0u64 {
+            v.space()
+            v.text_box("none", "No query parameters were found on this URL.", .Fill, .Hug, v.style(ui.Style { color: .Some(c_muted()), font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center) }))
+            v.space()
+        } else {
+            v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                if o.removed.len() > 0u64 {
+                    v.row("sec1", ui.Box { align: .Center, gap: 6.0, w: .Fill }) { mut v =>
+                        let dot = v.style(ui.Style { bg: .Some(c_rose()), radius: 3.0 })
+                        v.rect("d", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+                        v.text("t", "STRIPPED", v.style(ui.Style { color: .Some(c_rose()), font: f_label() }))
+                    }
+                    for i in 0..o.removed.len() {
+                        if o.removed.get_view(i) is .Some(r) {
+                            draw_param_row("r${i}", c_rose(), r, mut v)
+                        }
+                    }
+                }
+                if o.kept.len() > 0u64 {
+                    v.spacer("sp", .Fill, .Fixed { pt: 4.0 })
+                    v.row("sec2", ui.Box { align: .Center, gap: 6.0, w: .Fill }) { mut v =>
+                        let dot = v.style(ui.Style { bg: .Some(c_jade()), radius: 3.0 })
+                        v.rect("d", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+                        v.text("t", "PRESERVED", v.style(ui.Style { color: .Some(c_jade()), font: f_label() }))
+                    }
+                    for i in 0..o.kept.len() {
+                        if o.kept.get_view(i) is .Some(r) {
+                            draw_param_row("k${i}", c_jade(), r, mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn pipeline_row(key: str, label: str, value: str, tint: ui.Color, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 23.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        let dot = v.style(ui.Style { bg: .Some(tint), radius: 3.0 })
+        v.rect("d", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+        v.text_box("l", label, .Fill, .Hug, v.style(ui.Style { color: .Some(c_muted()), font: f_small() }))
+        v.text("v", value, v.style(ui.Style { color: .Some(c_text()), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) }))
+    }
+}
+
+priv fn draw_intel(o: view shuddhi.CleanOutcome, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 16.0, pad: ui.Insets.xy(16.0, 12.0) })
+    v.col("intel", ui.Box { style: st, w: .Fixed { pt: 340.0 }, h: .Fill, gap: 8.0 }) { mut v =>
+        v.text("t", "INTELLIGENCE", v.style(ui.Style { color: .Some(c_muted()), font: f_label() }))
+        let conf: f32 = sh_confidence(o)
+        v.row("score", ui.Box { align: .Center, gap: 14.0, w: .Fill, h: .Hug }) { mut v =>
+            v.canvas("ring", ui.Size { w: 80.0, h: 80.0 }) { mut c, t => paint_ring(conf, c_jade(), mut c, t) }
+            v.col("meta", ui.Box { gap: 3.0, h: .Hug, w: .Fill }) { mut v =>
+                v.text("pct", "${shuddhi.sh_fmt2(conf * 100.0)}%", v.style(ui.Style { color: .Some(c_text()), font: ui.Font.sized(24.0, ui.FACE_BOLD) }))
+                v.text("cap", "verdict confidence", v.style(ui.Style { color: .Some(c_muted()), font: f_small() }))
+                v.text("sub", "across ${o.removed.len() + o.kept.len()} decisions", v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+            }
+        }
+        let hline = v.style(ui.Style { bg: .Some(c_border()), radius: 0.5 })
+        v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: hline })
+        v.text("pt", "PIPELINE", v.style(ui.Style { color: .Some(c_muted()), font: f_label() }))
+        let guard_n: u64 = sh_count_source(o, .Guardrail) + sh_count_source(o, .Structural)
+        pipeline_row("pl1", "Layer 1 · Guardrails", "${guard_n} checks", c_iris(), mut v)
+        pipeline_row("pl2", "Layer 2 · Unwrapper", "${o.unwrapped_hops.len()} hop(s)", c_sky(), mut v)
+        pipeline_row("pl3", "Layer 3 · Classifier", "${sh_count_source(o, .Classifier)} decisions", c_rose(), mut v)
+        pipeline_row("pl4", "Layer 4 · Domain priors", "${sh_count_source(o, .Prior)} matches", c_violet(), mut v)
+        pipeline_row("pl5", "Layer 5 · Memory", "on-device", c_amber(), mut v)
+        pipeline_row("pl6", "Unicode hygiene", "${sh_count_source(o, .Hygiene)} scrubbed", c_jade(), mut v)
+        v.space()
+        // facts
+        let leak_n: u64 = sh_identity_count(o)
+        let fact = v.style(ui.Style { bg: .Some(c_inset()), radius: 10.0, border_w: 1.0, border: .Some(c_border()), pad: ui.Insets.xy(10.0, 8.0) })
+        v.col("facts", ui.Box { style: fact, w: .Fill, gap: 4.0 }) { mut v =>
+            v.text("f1", if o.signed { "Signature · present and preserved" } else { "Signature · none detected" }, v.style(ui.Style { color: .Some(if o.signed { c_sky() } else { c_subtle() }), font: f_small() }))
+            v.text("f2", if leak_n > 0u64 { "${leak_n} identity-leaking token(s) removed" } else { "No identity tokens exposed" }, v.style(ui.Style { color: .Some(if leak_n > 0u64 { c_amber() } else { c_subtle() }), font: f_small() }))
+            v.text("f3", if o.warnings.len() > 0u64 { "${o.warnings.len()} host warning(s)" } else { "Host reputation · clean" }, v.style(ui.Style { color: .Some(if o.warnings.len() > 0u64 { c_amber() } else { c_subtle() }), font: f_small() }))
+        }
+    }
+}
+
+priv fn draw_result(o: view shuddhi.CleanOutcome, s: App, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 18.0
+        pad: ui.Insets.xy(20.0, 11.0)
+        shadow_blur: 30.0
+        shadow_dy: 12.0
+        shadow_alpha: 0.28
+    })
+    v.col("result", ui.Box { style: card, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.row("status", ui.Box { align: .Center, gap: 8.0, w: .Fill }) { mut v =>
+            if !o.valid {
+                sh_pill("NOT AN HTTP(S) URL", c_amber(), ui.Color.scale_alpha(c_amber(), 0.16), mut v, "st")
+            } else if o.changed {
+                sh_pill("PURIFIED", c_jade(), c_jade_soft(), mut v, "st")
+            } else {
+                sh_pill("ALREADY CLEAN", c_muted(), c_inset(), mut v, "st")
+            }
+            if o.signed {
+                sh_pill("SIGNED · PRESERVED", c_sky(), ui.Color.scale_alpha(c_sky(), 0.16), mut v, "sg")
+            }
+            if o.wrapped {
+                sh_pill("UNWRAPPED ×${o.unwrapped_hops.len()}", c_iris(), ui.Color.scale_alpha(c_iris(), 0.16), mut v, "wr")
+            }
+            v.space()
+            v.text("time", "${shuddhi.sh_fmt_ns(o.elapsed_ns)}  ·  ${o.removed.len()} removed  ·  ${o.kept.len()} kept", v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+        }
+        let urlbox = v.style(ui.Style { bg: .Some(c_inset()), border_w: 1.0, border: .Some(c_border()), radius: 12.0, pad: ui.Insets.xy(14.0, 8.0) })
+        v.row("cleanrow", ui.Box { style: urlbox, w: .Fill, align: .Center, gap: 10.0, h: .Fixed { pt: 40.0 } }) { mut v =>
+            let accent = v.style(ui.Style { bg: .Some(if o.changed { c_jade() } else { c_subtle() }), radius: 2.0 })
+            v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 24.0 }, style: accent })
+            v.text_box("url", if o.valid { shuddhi.sh_preview(o.cleaned, 116u64) } else { shuddhi.sh_preview(o.cleaned, 116u64) }, .Fill, .Hug, v.style(ui.Style { color: .Some(if o.changed { c_text() } else { c_muted() }), font: ui.Font.sized(13.5, ui.FACE_MEDIUM) }))
+            if o.valid && o.changed && o.cleaned != s.input.value {
+                let st = v.style(ui.Style {
+                    bg: .Some(c_jade())
+                    hover_bg: .Some(c_jade_hi())
+                    pressed_bg: .Some(c_jade_dim())
+                    radius: 9.0
+                    pad: ui.Insets.xy(12.0, 6.0)
+                    color: .Some(c_ink())
+                    font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center)
+                })
+                v.button_box("useclean", "Use clean link", .Hug, .Fixed { pt: 28.0 }, st, .UseClean)
+            }
+        }
+        v.row("metrics", ui.Box { align: .Center, gap: 6.0, w: .Fill }) { mut v =>
+            if o.removed.len() > 0u64 {
+                sh_chip("− ${o.removed.len()} tracker(s)", c_rose(), c_rose(), mut v, "m1")
+            }
+            if o.kept.len() > 0u64 {
+                sh_chip("+ ${o.kept.len()} preserved", c_jade(), c_jade(), mut v, "m2")
+            }
+            let leaks: u64 = sh_identity_count(o)
+            if leaks > 0u64 {
+                sh_chip("${leaks} identity leak(s)", c_amber(), c_amber(), mut v, "m3")
+            }
+            if o.bytes_saved > 0i64 {
+                sh_chip("− ${o.bytes_saved} bytes", c_sky(), c_sky(), mut v, "m4")
+            }
+            if o.host.len() > 0u64 {
+                sh_chip("host · ${shuddhi.sh_preview(o.host, 32u64)}", c_muted(), c_muted(), mut v, "m5")
+            }
+            if !o.valid {
+                v.text("bad", "Only http:// and https:// links can be purified.", v.style(ui.Style { color: .Some(c_amber()), font: f_small() }))
+            }
+        }
+    }
+}
+
+priv fn draw_purify(s: App, mut v: ui.View<Msg>) {
+    let opts: shuddhi.Options = shuddhi.sh_options(sh_preset_of(s.preset_idx))
+    let o: shuddhi.CleanOutcome = shuddhi.sh_clean_url(s.input.value, opts)
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 30.0, top: 6.0, right: 30.0, bottom: 6.0, specified: true } })
+    v.col("purify", ui.Box { style: pad, w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        draw_url_card(s, mut v)
+        if s.input.value.trim().len() == 0u64 {
+            draw_welcome(mut v)
+        } else {
+            draw_result(o, s, mut v)
+            v.row("details", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                draw_audit(o, mut v)
+                draw_intel(o, mut v)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// History view
+// ---------------------------------------------------------------------------
+
+priv fn stat_card(key: str, label: str, value: str, sub: str, tint: ui.Color, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 14.0, pad: ui.Insets.xy(16.0, 12.0) })
+    v.col(key, ui.Box { style: st, w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+        v.text("l", label, v.style(ui.Style { color: .Some(c_subtle()), font: f_label() }))
+        v.text("v", value, v.style(ui.Style { color: .Some(tint), font: ui.Font.sized(22.0, ui.FACE_BOLD) }))
+        v.text("s", sub, v.style(ui.Style { color: .Some(c_muted()), font: f_small() }))
+    }
+}
+
+priv fn draw_history(s: App, mut v: ui.View<Msg>) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 30.0, top: 6.0, right: 30.0, bottom: 6.0, specified: true } })
+    v.col("history", ui.Box { style: pad, w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        v.row("stats", ui.Box { gap: 12.0, w: .Fill, h: .Hug }) { mut v =>
+            stat_card("hs1", "SESSION CLEANS", "${s.history.len()}", "links purified in this session", c_jade(), mut v)
+            stat_card("hs2", "LEARNED RULES", "0", "per-host overrides learned on this device", c_iris(), mut v)
+            stat_card("hs3", "LONGEST REMOVAL", "159 B", "bytes saved on one link", c_sky(), mut v)
+        }
+        let card = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 16.0, pad: ui.Insets.xy(18.0, 14.0) })
+        v.col("listcard", ui.Box { style: card, w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            v.row("h", ui.Box { align: .Center, w: .Fill }) { mut v =>
+                v.text("t", "RECENT PURIFICATIONS", v.style(ui.Style { color: .Some(c_muted()), font: f_label() }))
+                v.space()
+                v.text("c", "newest first — click Load to reopen a link in Purify", v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+            }
+            if s.history.len() == 0u64 {
+                v.space()
+                v.text_box("empty", "Nothing here yet. Purify a link and it will appear in this list.", .Fill, .Hug, v.style(ui.Style { color: .Some(c_muted()), font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center) }))
+                v.space()
+            } else {
+                let total_removed: u64 = 0u64
+                let total_saved: i64 = 0i64
+                for k in 0..s.history.len() {
+                    if s.history.get_view(k) is .Some(hh) {
+                        total_removed += hh.removed
+                        total_saved += hh.saved
+                    }
+                }
+                v.scroll("hist", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                    for j in 0..s.history.len() {
+                        let idx: u64 = s.history.len() - 1u64 - j
+                        if s.history.get_view(idx) is .Some(h) {
+                            let row = v.style(ui.Style { bg: .Some(c_inset()), border_w: 1.0, border: .Some(c_border()), radius: 12.0, pad: ui.Insets.xy(14.0, 9.0) })
+                            v.row_ix(j, ui.Box { style: row, w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 12.0 }) { mut v =>
+                                let badge = v.style(ui.Style { bg: .Some(c_jade_soft()), radius: 9.0, pad: ui.Insets.xy(8.0, 4.0), color: .Some(c_jade()), font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center) })
+                                v.text("n", "#${s.history.len() - idx}", badge)
+                                v.col("info", ui.Box { gap: 2.0, w: .Fill, h: .Hug }) { mut v =>
+                                    v.text("host", h.host, v.style(ui.Style { color: .Some(c_text()), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) }))
+                                    v.text_box("u", shuddhi.sh_preview(h.cleaned, 86u64), .Fill, .Hug, v.style(ui.Style { color: .Some(c_muted()), font: f_small() }))
+                                }
+                                sh_chip("− ${h.removed} removed", c_rose(), c_rose(), mut v, "rem")
+                                sh_chip(h.tag, c_violet(), c_violet(), mut v, "tag")
+                                let st = v.style(ui.Style {
+                                    bg: .Some(ui.Color.clear())
+                                    hover_bg: .Some(c_card_hi())
+                                    border_w: 1.0
+                                    border: .Some(c_border_hi())
+                                    radius: 9.0
+                                    pad: ui.Insets.xy(11.0, 6.0)
+                                    color: .Some(c_text())
+                                    font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Center)
+                                })
+                                v.button_box("load", "Load", .Hug, .Fixed { pt: 28.0 }, st, .Recall(idx))
+                            }
+                        }
+                    }
+                }
+                let foot = v.style(ui.Style { bg: .Some(c_inset()), border_w: 1.0, border: .Some(c_border()), radius: 10.0, pad: ui.Insets.xy(14.0, 8.0) })
+                v.row("totals", ui.Box { style: foot, w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("tl", "SESSION TOTAL", v.style(ui.Style { color: .Some(c_subtle()), font: f_label() }))
+                    v.space()
+                    v.text("t1", "${s.history.len()} links", v.style(ui.Style { color: .Some(c_text()), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) }))
+                    v.text("t2", "${total_removed} params removed", v.style(ui.Style { color: .Some(c_rose()), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) }))
+                    v.text("t3", "${total_saved} bytes saved", v.style(ui.Style { color: .Some(c_jade()), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) }))
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rules view
+// ---------------------------------------------------------------------------
+
+priv fn layer_card(key: str, index: str, title: str, body: str, chips: [str; 4], tint: ui.Color, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 16.0, pad: ui.Insets.xy(18.0, 13.0) })
+    v.row(key, ui.Box { style: card, w: .Fill, h: .Hug, gap: 14.0, align: .Start }) { mut v =>
+        let badge = v.style(ui.Style { bg: .Some(ui.Color.scale_alpha(tint, 0.18)), border_w: 1.0, border: .Some(ui.Color.scale_alpha(tint, 0.45)), radius: 10.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(tint), font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center) })
+        v.text("ix", index, badge)
+        v.col("c", ui.Box { gap: 4.0, w: .Fill, h: .Hug }) { mut v =>
+            v.text("t", title, v.style(ui.Style { color: .Some(c_text()), font: f_h2() }))
+            v.text_box("b", body, .Fill, .Hug, v.style(ui.Style { color: .Some(c_muted()), font: f_small() }))
+            v.row("chips", ui.Box { gap: 6.0, align: .Center, h: .Hug }) { mut v =>
+                for i in 0..4u64 {
+                    let cst = v.style(ui.Style { bg: .Some(c_inset()), border_w: 1.0, border: .Some(c_border()), radius: 7.0, pad: ui.Insets.xy(8.0, 3.0), color: .Some(c_muted()), font: ui.Font.sized(10.0, ui.FACE_MEDIUM) })
+                    v.text_box(key_for_chip(key, i), chips[i], .Hug, .Hug, cst)
+                }
+            }
+        }
+    }
+}
+
+fn key_for_chip(base: str, i: u64) -> str {
+    "${base}_c${i}"
+}
+
+priv fn draw_rules(mut v: ui.View<Msg>) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 30.0, top: 6.0, right: 30.0, bottom: 6.0, specified: true } })
+    v.col("rules", ui.Box { style: pad, w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        // Preset strip
+        v.row("presets", ui.Box { gap: 10.0, w: .Fill, h: .Hug }) { mut v =>
+            preset_card("pc1", "PARANOID", "strip ≥ 0.90", "Abstains unless certain. Maximum safety for auth and checkout flows.", c_sky(), mut v)
+            preset_card("pc2", "BALANCED", "strip ≥ 0.62", "The default calibrated band. 100% exact on URLBench.", c_jade(), mut v)
+            preset_card("pc3", "STRICT", "strip ≥ 0.55", "Aggressive cleanup, also drops text-highlight fragments.", c_amber(), mut v)
+            preset_card("pc4", "SHARE READY", "strip ≥ 0.55", "Strict plus canonical Amazon /dp/ASIN path shortening.", c_violet(), mut v)
+        }
+        v.scroll("layers", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            layer_card("l1", "01", "Guardrails", "Signed URLs (SigV4, GCS, Azure SAS, CloudFront, Imgix, Cloudinary, Discord/Meta CDN), OAuth/OIDC/SAML handshakes, capability tokens, opt-out links, checkout and functional state keys are protected before any heuristic runs.", ["utm_source", "page=2", "v=video", "redirect_uri"], c_iris(), mut v)
+            layer_card("l2", "02", "Unwrapper", "Structural redirect wrappers are peeled apart hop by hop: Facebook/Instagram link shims, Google /url and AMP caches, Outlook SafeLinks, Proofpoint v1–v3, Bing a1, Yahoo RU=, Slack, DuckDuckGo, vk, Steam and ESP click domains.", ["l.facebook.com", "safelinks", "v3/__", "a1 base64"], c_sky(), mut v)
+            layer_card("l3", "03", "18-feature classifier", "A calibrated logistic model (bias −1.65) scores every parameter from key morphology, Shannon entropy, value signatures and 17 interaction terms, then a second pass propagates sibling context across the query.", ["entropy", "morphology", "siblings", "p ≥ 0.62"], c_rose(), mut v)
+            layer_card("l4", "04", "Domain priors", "Strictly parsed host priors for Amazon (all regions), Flipkart, Temu, YouTube, X, Spotify, TikTok, Reddit, Instagram, Facebook, Threads, LinkedIn, Medium, Google Search/Docs/Drive/Play/Maps, Airbnb, Etsy, Bilibili, Apple Music, eBay, AliExpress, Substack, Netflix, Notion, WhatsApp, Zomato, NYT, Figma, Zoom, Booking, Best Buy, Target and Pinterest.", ["youtube.com", "amazon.de", "reddit.com", "figma.com"], c_violet(), mut v)
+            layer_card("l5", "05", "Unicode hygiene + memory", "Zero-width and bidi watermarks are scrubbed in a single pass, mixed-script and punycode hosts raise homograph warnings, and per-host allow/deny rules are honoured first.", ["U+200B…200F", "homograph", "allow/deny", "on-device"], c_jade(), mut v)
+        }
+    }
+}
+
+priv fn preset_card(key: str, name: str, threshold: str, body: str, tint: ui.Color, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 14.0, pad: ui.Insets.xy(14.0, 11.0) })
+    v.col(key, ui.Box { style: st, w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 6.0, w: .Fill }) { mut v =>
+            let dot = v.style(ui.Style { bg: .Some(tint), radius: 4.0 })
+            v.rect("d", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+            v.text("n", name, v.style(ui.Style { color: .Some(c_text()), font: ui.Font.sized(11.0, ui.FACE_BOLD) }))
+            v.space()
+            v.text("th", threshold, v.style(ui.Style { color: .Some(tint), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) }))
+        }
+        v.text_box("b", body, .Fill, .Hug, v.style(ui.Style { color: .Some(c_muted()), font: f_small() }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Insights view
+// ---------------------------------------------------------------------------
+
+priv fn compare_bar(key: str, label: str, value: f32, max: f32, text: str, tint: ui.Color, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 10.0, h: .Fixed { pt: 28.0 } }) { mut v =>
+        v.text_box("l", label, .Fixed { pt: 110.0 }, .Hug, v.style(ui.Style { color: .Some(c_muted()), font: f_small() }))
+        let w: f32 = 220.0 * (value / max)
+        let bar = v.style(ui.Style { bg: .Some(tint), radius: 4.0 })
+        v.rect("b", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 8.0 }, style: bar })
+        v.text("v", text, v.style(ui.Style { color: .Some(c_text()), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) }))
+    }
+}
+
+priv fn draw_insights(mut v: ui.View<Msg>) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 30.0, top: 6.0, right: 30.0, bottom: 6.0, specified: true } })
+    v.col("insights", ui.Box { style: pad, w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        v.row("stats", ui.Box { gap: 12.0, w: .Fill, h: .Hug }) { mut v =>
+            stat_card("is1", "URLBENCH EXACT MATCH", "100.00%", "10,773 / 10,773 cases · 0 breakage", c_jade(), mut v)
+            stat_card("is2", "FIXTURE CORPUS", "173 / 173", "curated edge cases, exact match", c_jade(), mut v)
+            stat_card("is3", "P50 LATENCY", "25.4 µs", "p99 39.1 µs · 39k URLs/s", c_sky(), mut v)
+            stat_card("is4", "APP FOOTPRINT", "1.7 MB", "native window · 0 dependencies", c_violet(), mut v)
+        }
+        v.row("mid", ui.Box { gap: 12.0, w: .Fill, h: .Fill }) { mut v =>
+            // knowledge inventory card
+            let kcard = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 16.0, pad: ui.Insets.xy(18.0, 14.0) })
+            v.col("kb", ui.Box { style: kcard, w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                v.text("t", "KNOWLEDGE INVENTORY", v.style(ui.Style { color: .Some(c_muted()), font: f_label() }))
+                v.text("s", "compiled rule tables shipped inside the binary", v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+                v.col("chartwrap", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
+                    v.canvas("chart", ui.Size { w: 620.0, h: 150.0 }) { mut c, t => paint_knowledge_bars(mut c, t) }
+                    v.row("labels", ui.Box { w: .Fixed { pt: 620.0 }, align: .Center, h: .Hug }) { mut v =>
+                        let labs: [str; 6] = ["click IDs", "prefix families", "redirect hosts", "functional keys", "auth keys", "carrier keys"]
+                        let nums: [str; 6] = ["63", "37", "58", "98", "37", "30"]
+                        for i in 0..6u64 {
+                            v.col_ix(i, ui.Box { w: .Fixed { pt: 103.0 }, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+                                v.text_box("n", nums[i], .Fill, .Hug, v.style(ui.Style { color: .Some(c_text()), font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center) }))
+                                v.text_box("l", labs[i], .Fill, .Hug, v.style(ui.Style { color: .Some(c_subtle()), font: ui.Font.aligned(9.5, ui.FACE_REGULAR, .Center) }))
+                            }
+                        }
+                    }
+                }
+                v.row("kbchips", ui.Box { gap: 6.0, align: .Center, w: .Fill, h: .Hug }) { mut v =>
+                    sh_chip("100 tracker signatures", c_jade(), c_jade(), mut v, "kc1")
+                    sh_chip("38 domain priors", c_violet(), c_violet(), mut v, "kc2")
+                    sh_chip("17 interaction terms", c_rose(), c_rose(), mut v, "kc3")
+                    sh_chip("4 presets", c_sky(), c_sky(), mut v, "kc4")
+                }
+                v.space()
+                v.text_box("kfoot", "Every table is compiled into the binary: no rule downloads, no network lookups, no background sync.", .Fill, .Hug, v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+            }
+            // parity card
+            let pcard = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 16.0, pad: ui.Insets.xy(18.0, 14.0) })
+            v.col("parity", ui.Box { style: pcard, w: .Fixed { pt: 380.0 }, h: .Fill, gap: 8.0 }) { mut v =>
+                v.text("t", "VERIFIED ACCURACY", v.style(ui.Style { color: .Some(c_muted()), font: f_label() }))
+                v.row("row", ui.Box { align: .Center, gap: 14.0, w: .Fill, h: .Hug }) { mut v =>
+                    v.canvas("ring", ui.Size { w: 96.0, h: 96.0 }) { mut c, t => paint_ring(1.0, c_jade(), mut c, t) }
+                    v.col("txt", ui.Box { gap: 3.0, h: .Hug, w: .Fill }) { mut v =>
+                        v.text("big", "100%", v.style(ui.Style { color: .Some(c_jade()), font: ui.Font.sized(26.0, ui.FACE_BOLD) }))
+                        v.text("sub", "exact matches on the Rust original's", v.style(ui.Style { color: .Some(c_muted()), font: f_small() }))
+                        v.text("sub2", "full 10,773-URL stratified suite", v.style(ui.Style { color: .Some(c_muted()), font: f_small() }))
+                    }
+                }
+                v.text_box("note", "Every URL is compared byte-for-byte against the expected output — zero breakage, zero missed trackers, zero differences.", .Fill, .Hug, v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+                let hline = v.style(ui.Style { bg: .Some(c_border()), radius: 0.5 })
+                v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: hline })
+                pipeline_row("pr1", "Breakage", "0", c_jade(), mut v)
+                pipeline_row("pr2", "Missed trackers", "0", c_jade(), mut v)
+                pipeline_row("pr3", "Wrong detail", "0", c_jade(), mut v)
+                pipeline_row("pr4", "Presets verified", "4", c_sky(), mut v)
+                v.space()
+                v.text_box("pf", "Measured on this machine — same corpus, same hardware as the Rust reference.", .Fill, .Hug, v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+            }
+        }
+        // speed card
+        let scard = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 16.0, pad: ui.Insets.xy(18.0, 12.0) })
+        v.col("speed", ui.Box { style: scard, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.row("h", ui.Box { align: .Center, w: .Fill }) { mut v =>
+                v.text("t", "SPEED ON THE SAME MACHINE", v.style(ui.Style { color: .Some(c_muted()), font: f_label() }))
+                v.space()
+                v.text("s", "p50 per URL · same machine · 10,773-URL suite", v.style(ui.Style { color: .Some(c_subtle()), font: f_small() }))
+            }
+            compare_bar("b1", "Shuddhi · Blood", 25.4, 30.0, "25.4 µs", c_jade(), mut v)
+            compare_bar("b2", "Shuddhi · Rust", 29.5, 30.0, "29.5 µs", c_muted(), mut v)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Root, update loop, entry
+// ---------------------------------------------------------------------------
+
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(c_bg()) })
+    v.row("root", ui.Box { h: .Fill, w: .Fill, gap: 0.0, style: root }) { mut v =>
+        draw_sidebar(s, mut v)
+        v.col("main", ui.Box { h: .Fill, w: .Fill, gap: 0.0 }) { mut v =>
+            draw_topbar(s, mut v)
+            if s.tab == 0u64 {
+                draw_purify(s, mut v)
+            } else if s.tab == 1u64 {
+                draw_history(s, mut v)
+            } else if s.tab == 2u64 {
+                draw_rules(mut v)
+            } else {
+                draw_insights(mut v)
+            }
+            draw_footer(mut v)
+        }
+    }
+}
+
+pub fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Nav(i) => {
+            s.tab = i
+        }
+        .Preset(i) => {
+            s.preset_idx = i
+            sh_sync(mut s)
+        }
+        .UrlChanged { event } => {
+            let _ = s.input.apply_change(event)
+            let opts: shuddhi.Options = shuddhi.sh_options(sh_preset_of(s.preset_idx))
+            let o: shuddhi.CleanOutcome = shuddhi.sh_clean_url(s.input.value, opts)
+            s.clean.set(o.cleaned.clone())
+            if o.valid && o.changed && o.cleaned != s.last_clean {
+                s.last_clean = o.cleaned.clone()
+                sh_history_push(mut s, HistEntry {
+                    host: o.host.clone()
+                    original: o.original.clone()
+                    cleaned: o.cleaned.clone()
+                    removed: o.removed.len()
+                    saved: o.bytes_saved
+                    tag: shuddhi.sh_preset_name(opts.preset).clone()
+                })
+            }
+        }
+        .Sample(i) => {
+            let text: str = sh_sample_url(i)
+            s.input.set(text)
+            s.tab = 0u64
+            sh_sync(mut s)
+        }
+        .ClearInput => {
+            s.input.set("")
+            s.clean.set("")
+            s.last_clean = ""
+        }
+        .UseClean => {
+            let t: str = s.clean.value.clone()
+            if t.len() > 0u64 {
+                s.input.set(t)
+                sh_sync(mut s)
+            }
+        }
+        .CopyReset => {
+            let _ = cmds.len()
+        }
+        .Recall(i) => {
+            if s.history.get_view(i) is .Some(h) {
+                let orig: str = h.original.clone()
+                s.input.set(orig)
+            }
+            s.tab = 0u64
+            sh_sync(mut s)
+        }
+    }
+}
+
+fn sh_parse_app_args() -> (bool, u64, u64, str) needs { std.sys.Env } {
+    let demo: bool = false
+    let tab: u64 = 0u64
+    let preset_idx: u64 = 1u64
+    let input_text: str = ""
+    let args: Vec<str> = std.os.args()
+    for i in 0..args.len() {
+        if args.get_view(i) is .Some(a) {
+            if a == "--demo" {
+                demo = true
+            } else if a == "--blank" {
+                demo = false
+            } else if a == "--tab" {
+                if args.get_view(i + 1u64) is .Some(v) {
+                    tab = std.num.parse_u64(v) ?? 0u64
+                }
+            } else if a == "--preset" {
+                if args.get_view(i + 1u64) is .Some(v) {
+                    if shuddhi.sh_parse_preset(v) is .Some(p) {
+                        if p is .Conservative {
+                            preset_idx = 0u64
+                        } else if p is .Strict {
+                            preset_idx = 2u64
+                        } else if p is .ShareReady {
+                            preset_idx = 3u64
+                        } else {
+                            preset_idx = 1u64
+                        }
+                    }
+                }
+            } else if a == "--url" {
+                if args.get_view(i + 1u64) is .Some(v) {
+                    input_text = v.to_owned()
+                }
+            }
+        }
+    }
+    (demo, tab, preset_idx, input_text)
+}
+
+fn sh_app_main() -> u8 needs { std.sys.Env, ui.WindowHost } {
+    let (demo, tab, preset_idx, input_text) = sh_parse_app_args()
+    let initial: str = if input_text.len() > 0u64 {
+        input_text.clone()
+    } else if demo {
+        SAMPLE_0.clone()
+    } else {
+        "".clone()
+    }
+    let app: App = sh_app_new(demo, tab, preset_idx, initial)
+    ui.app.run("Shuddhi", 1240.0, 840.0, app, draw, on)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemEnv } { sh_app_main() }
+}

@@ -1,0 +1,37 @@
+namespace shuddhi.app
+
+test "preset index mapping" {
+    assert sh_preset_of(0u64) is .Conservative
+    assert sh_preset_of(1u64) is .Balanced
+    assert sh_preset_of(2u64) is .Strict
+    assert sh_preset_of(3u64) is .ShareReady
+}
+
+test "samples clean to the advertised results" {
+    let a = sh_app_new(false, 0u64, 1u64, sh_sample_url(0u64))
+    sh_sync(mut a)
+    assert a.clean.value == "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s"
+    let b = sh_app_new(false, 0u64, 3u64, sh_sample_url(1u64))
+    sh_sync(mut b)
+    assert b.clean.value == "https://www.amazon.com/dp/B08N5WRWNW?psc=1&th=1"
+}
+
+test "demo history is seeded and capped" {
+    let a = sh_app_new(true, 0u64, 1u64, "")
+    assert a.history.len() == 6u64
+    a.input.set(sh_sample_url(2u64))
+    sh_sync(mut a)
+    assert a.history.len() == 6u64
+    assert a.clean.value == "https://www.figma.com/design/abcXYZ/System?node-id=102-44&t=AbC"
+    let .Some(last) = a.history.get_view(5u64) else { assert false; return }
+    assert last.host == "www.figma.com"
+    assert last.removed == 2u64
+    let .Some(first) = a.history.get_view(0u64) else { assert false; return }
+    assert first.host == "www.reddit.com"
+}
+
+test "blank app starts empty" {
+    let a = sh_app_new(false, 0u64, 1u64, "")
+    assert a.history.len() == 0u64
+    assert a.clean.value == ""
+}

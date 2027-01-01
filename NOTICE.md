@@ -24,12 +24,17 @@ Derived, ported or reproduced from the upstream project, under the MIT License:
 - `data/urlbench_10773.json` — the 10,773-case stratified URLBench suite exported
   from the upstream `shuddhi-bench` crate (`build_stratified_suite()`).
 
-The Blood implementation (`core/`, `main.blood`) is original code written
+The Blood implementation (`core/`, `app/`) is original code written
 for this repository; it reproduces the upstream decisions and is verified against
 the upstream engine across all presets (see README).
 
 ## Blood toolchain
 
 Built with **Blood** <https://github.com/anomalyco/blood> (MIT, the Blood language
-and toolchain, v0.0.30). The engine and CLI depend only on Blood's standard
-library — no external packages.
+and toolchain, v0.0.30). The engine depends only on Blood's standard library;
+the desktop app uses Blood's official `ui`, `ui.app` and `ui.tokens` packages
+(MIT, same repository), locked in `package.lock`.
+
+The Linux build bundles `libwgpu_native.so` from **wgpu-native** v29
+<https://github.com/gfx-rs/wgpu-native> (Apache-2.0 OR MIT), used through
+Blood's `ui` renderer.

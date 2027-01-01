@@ -1,0 +1,26 @@
+/// Shuddhi desktop app (`shuddhi.app.main`) — the product: a native Blood `ui`
+/// window over the pure purification engine in the root `shuddhi` package.
+Package {
+    name: "shuddhi.app"
+    version: "0.7.0"
+    entry: "shuddhi.app.main"
+    windows: Windows {
+        icon: "assets/shuddhi.ico"
+        product: "Shuddhi"
+        description: "Private link purifier"
+        company: "Shuddhi contributors"
+        copyright: "Copyright (c) 2026 Shuddhi contributors"
+    }
+    deps: [
+        Dep { name: "shuddhi", source: .Path { path: ".." }, caps: [.Env, .Fs, .Stdio] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: []
+        windows: Link {
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

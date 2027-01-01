@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the Windows setup.exe (NSIS) from dist/shuddhi-windows-x64.exe on any
-# host with `makensis` installed (Linux: apt-get install nsis).
+# Build the Windows setup.exe (NSIS) + portable zip from
+# dist/shuddhi-windows-x64.exe on any host with `makensis` and `zip`.
 # Usage: packaging/windows/build-installer.sh [version]
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -17,11 +17,10 @@ fi
 (cd packaging/windows && makensis -V2 -DVERSION="$VERSION" shuddhi.nsi)
 echo "Built dist/Shuddhi-Setup-${VERSION}.exe"
 
-# Portable zip (shuddhi.exe + docs)
 if command -v zip >/dev/null 2>&1; then
   rm -rf dist/win-portable
   mkdir -p dist/win-portable
-  cp dist/shuddhi-windows-x64.exe dist/win-portable/shuddhi.exe
+  cp dist/shuddhi-windows-x64.exe dist/win-portable/Shuddhi.exe
   cp README.md LICENSE NOTICE.md dist/win-portable/
   rm -f dist/shuddhi-windows-x64.zip
   (cd dist/win-portable && zip -qr ../shuddhi-windows-x64.zip .)

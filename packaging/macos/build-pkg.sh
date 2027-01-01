@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the macOS .pkg installer and portable .zip from dist/shuddhi-macos.
-# Must run on macOS (pkgbuild + ditto). Usage: packaging/macos/build-pkg.sh [version]
+# Build the Shuddhi.app bundle, .pkg installer, .dmg and portable .zip on macOS.
+# Usage: packaging/macos/build-pkg.sh [version]   (needs dist/shuddhi-macos)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
@@ -10,28 +10,43 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 VERSION="${1:-$(sed -n 's/.*version: "\(.*\)"/\1/p' package.blood | head -1)}"
 BIN="dist/shuddhi-macos"
-if [ ! -x "$BIN" ]; then
-  echo "error: build $BIN first (blood build --release shuddhi.main -o dist/shuddhi-macos)" >&2
-  exit 1
+[ -x "$BIN" ] || { echo "error: build $BIN first (blood build --release shuddhi.app.main -o $BIN)" >&2; exit 1; }
+
+APP="dist/Shuddhi.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN" "$APP/Contents/MacOS/shuddhi"
+chmod +x "$APP/Contents/MacOS/shuddhi"
+sed "s/@VERSION@/${VERSION}/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+printf 'APPL????' > "$APP/Contents/PkgInfo"
+
+# Icon: compile the committed iconset into AppIcon.icns
+if command -v iconutil >/dev/null 2>&1 && [ -d packaging/macos/AppIcon.iconset ]; then
+  rm -f "$APP/Contents/Resources/AppIcon.icns"
+  iconutil -c icns packaging/macos/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns" || \
+    echo "warn: iconutil failed; continuing without .icns" >&2
 fi
 
-# Portable zip (binary + docs)
-STAGE="$(mktemp -d)"
-mkdir -p "$STAGE/shuddhi-macos"
-cp "$BIN" "$STAGE/shuddhi-macos/shuddhi"
-cp README.md LICENSE NOTICE.md "$STAGE/shuddhi-macos/"
-cp packaging/linux/shuddhi.bash "$STAGE/shuddhi-macos/"
-rm -f dist/shuddhi-macos.zip
-(cd "$STAGE" && zip -qr "$ROOT/dist/shuddhi-macos.zip" shuddhi-macos)
-rm -rf "$STAGE"
+# Ad-hoc sign so the bundle launches locally.
+codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "warn: codesign unavailable; bundle is unsigned" >&2
 
-# Installer package: /usr/local/bin/shuddhi
-PKGROOT="$(mktemp -d)"
-mkdir -p "$PKGROOT/usr/local/bin"
-cp "$BIN" "$PKGROOT/usr/local/bin/shuddhi"
-chmod 755 "$PKGROOT/usr/local/bin/shuddhi"
+# Portable zip
+rm -f dist/shuddhi-macos.zip
+ditto -c -k --keepParent "$APP" dist/shuddhi-macos.zip
+
+# Installer package (installs /Applications/Shuddhi.app)
 rm -f "dist/Shuddhi-${VERSION}.pkg"
-pkgbuild --root "$PKGROOT" --identifier dev.shuddhi.cli --version "$VERSION" \
-  --install-location / "dist/Shuddhi-${VERSION}.pkg"
-rm -rf "$PKGROOT"
-echo "Built dist/Shuddhi-${VERSION}.pkg and dist/shuddhi-macos.zip"
+pkgbuild --component "$APP" --install-location /Applications \
+  --identifier dev.shuddhi.app --version "$VERSION" "dist/Shuddhi-${VERSION}.pkg"
+
+# Disk image
+if command -v hdiutil >/dev/null 2>&1; then
+  STAGE="$(mktemp -d)"
+  cp -R "$APP" "$STAGE/Shuddhi.app"
+  ln -s /Applications "$STAGE/Applications"
+  rm -f "dist/Shuddhi-${VERSION}.dmg"
+  hdiutil create -volname "Shuddhi ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO \
+    "dist/Shuddhi-${VERSION}.dmg" >/dev/null 2>&1 || echo "warn: hdiutil failed; skipping .dmg" >&2
+  rm -rf "$STAGE"
+fi
+echo "Built dist/Shuddhi.app, dist/shuddhi-macos.zip, dist/Shuddhi-${VERSION}.pkg"
