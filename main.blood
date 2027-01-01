@@ -1,7 +1,7 @@
 /// Shuddhi — command-line interface (`shuddhi.main`).
 namespace shuddhi
 
-pub const SH_VERSION: str = "0.6.0"
+pub const SH_VERSION: str = "0.6.1"
 
 priv fn sh_write(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(s) catch { _ => () }
@@ -127,7 +127,9 @@ priv fn sh_help_text() -> str {
     let h: str = ""
     h.push("Shuddhi ${SH_VERSION} — fast, private URL purification written in Blood\n\n")
     h.push("USAGE\n")
-    h.push("  shuddhi <command> [options] [input]\n\n")
+    h.push("  shuddhi <command> [options] [input]\n")
+    h.push("  shuddhi <url>        clean a URL directly\n")
+    h.push("  shuddhi              open the interactive prompt (no arguments in a terminal)\n\n")
     h.push("COMMANDS\n")
     h.push("  clean [url|-]        Strip trackers and unwrap redirects; prints the clean URL/text\n")
     h.push("  explain [url|-]      Show every removed/kept parameter with layer, score and reason\n")
@@ -504,9 +506,190 @@ priv fn sh_cmd_doctor() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     if smoke_ok { 0u8 } else { 1u8 }
 }
 
+// ---------------------------------------------------------------------------
+// Interactive mode — `shuddhi` with no arguments on a terminal opens a small
+// prompt (so double-clicking the binary on Windows gives a usable window).
+// ---------------------------------------------------------------------------
+
+priv fn sh_read_line() -> Option<str> needs { std.sys.Stdio } {
+    let acc: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = std.sys.Stdio.read_in_max(mut chunk, 1u64) catch { _ => 0u64 }
+        if n == 0u64 {
+            if acc.len() == 0u64 {
+                return .None
+            }
+            break
+        }
+        let b: u8 = chunk.byte(0u64)
+        if b == 10u8 {
+            break
+        }
+        if b != 13u8 {
+            acc.push_byte(b)
+        }
+    }
+    .Some(acc.into_str_lossy())
+}
+
+priv fn sh_repl_help() -> str {
+    let h: str = ""
+    h.push("  Commands\n")
+    h.push("    <url>            purify a link (text with several links works too)\n")
+    h.push("    explain <url>    full audit: every removed/kept parameter and why\n")
+    h.push("    preset <name>    conservative | balanced | strict | share_ready\n")
+    h.push("    stats            lifetime counters\n")
+    h.push("    rules            what the engine knows\n")
+    h.push("    clear            clear the screen\n")
+    h.push("    exit             quit\n\n")
+    h
+}
+
+priv fn sh_repl_result(o: view CleanOutcome, preset: Preset) needs { std.sys.Stdio } {
+    if !o.valid {
+        sh_write("  ✗ not an http(s) link — paste a URL starting with http:// or https://\n\n")
+        return
+    }
+    if o.changed {
+        sh_write("  ✔ ${o.cleaned}\n")
+        let tail: str = ""
+        if o.bytes_saved > 0i64 {
+            tail.push(" · ${o.bytes_saved} bytes saved")
+        }
+        if o.wrapped {
+            tail.push(" · ${o.unwrapped_hops.len()} wrapper hop(s) undone")
+        }
+        if o.signed {
+            tail.push(" · signed URL preserved")
+        }
+        sh_write("    ${o.removed.len()} removed · ${o.kept.len()} kept${tail} · ${sh_fmt_ns(o.elapsed_ns)}\n")
+        if o.removed.len() > 0u64 {
+            let ks: str = "    removed:"
+            for i in 0..o.removed.len() {
+                if i >= 14u64 {
+                    ks.push(" …")
+                    break
+                }
+                if o.removed.get_view(i) is .Some(r) {
+                    ks.push(" ${r.key}")
+                }
+            }
+            sh_write("${ks}\n")
+        }
+    } else {
+        sh_write("  ✔ ${o.cleaned}\n")
+        let signote: str = if o.signed { " · signed URL preserved" } else { "" }
+        sh_write("    already clean · ${o.kept.len()} functional parameter(s) kept${signote} · ${sh_fmt_ns(o.elapsed_ns)}\n")
+    }
+    let _ = preset
+    sh_write("\n")
+}
+
+priv fn sh_cmd_repl(preset_in: Preset, max_depth: u64, color: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let preset: Preset = preset_in
+    sh_write("\n  ◆ Shuddhi ${SH_VERSION} — private link purifier, written in Blood\n")
+    sh_write("  Paste a URL and press Enter. Type 'help' for commands, 'exit' to quit.\n")
+    sh_write("  Preset: ${sh_preset_name(preset).clone()} — switch with: preset strict\n\n")
+    let _ = color
+    loop {
+        sh_write("  shuddhi> ")
+        if sh_read_line() is .Some(line) {
+            let t: str = line.trim().clone()
+            if t.len() == 0u64 {
+                continue
+            }
+            if t == "exit" || t == "quit" || t == "q" {
+                break
+            }
+            if t == "help" || t == "?" {
+                sh_write(sh_repl_help())
+                continue
+            }
+            if t == "clear" || t == "cls" {
+                for _k in 0..40u64 {
+                    sh_write("\n")
+                }
+                continue
+            }
+            if t == "stats" {
+                let _ = sh_cmd_stats()
+                sh_write("\n")
+                continue
+            }
+            if t == "rules" {
+                let _ = sh_cmd_rules()
+                sh_write("\n")
+                continue
+            }
+            if t == "preset" {
+                sh_write("  preset is ${sh_preset_name(preset).clone()}\n\n")
+                continue
+            }
+            if t.starts_with("preset ") {
+                let name: str = t[7u64..t.len()].trim().clone()
+                if sh_parse_preset(name) is .Some(p) {
+                    preset = p
+                    sh_write("  preset → ${sh_preset_name(preset).clone()}\n\n")
+                } else {
+                    sh_write("  unknown preset '${name}' — use conservative, balanced, strict or share_ready\n\n")
+                }
+                continue
+            }
+            let base: Options = sh_options(preset)
+            let opts: Options = Options { preset: base.preset, strip_text_fragments: base.strip_text_fragments, max_unwrap_depth: max_depth }
+            let mem: Memory = sh_load_memory_file()
+            if t.starts_with("explain ") {
+                let raw: str = t[8u64..t.len()].trim().clone()
+                let o: CleanOutcome = sh_clean_url_with_memory(raw, opts, mem.entries)
+                if o.changed {
+                    sh_record_run(o, preset)
+                }
+                sh_write("${sh_explain_human(o, preset, color)}\n")
+                continue
+            }
+            if t.starts_with("clean ") {
+                let raw: str = t[6u64..t.len()].trim().clone()
+                let o: CleanOutcome = sh_clean_url_with_memory(raw, opts, mem.entries)
+                if o.changed {
+                    sh_record_run(o, preset)
+                }
+                sh_repl_result(o, preset)
+                continue
+            }
+            if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("www.") {
+                let mut_url: str = t.clone()
+                if t.starts_with("www.") {
+                    mut_url = "https://${t}"
+                }
+                if mut_url.contains(" ") {
+                    let tout: TextOutcome = sh_clean_text_with_memory(mut_url, opts, mem.entries)
+                    sh_write("  ✔ ${tout.cleaned}\n    ${tout.urls_found} URL(s) found · ${tout.total_params_removed} parameter(s) removed\n\n")
+                } else {
+                    let o: CleanOutcome = sh_clean_url_with_memory(mut_url, opts, mem.entries)
+                    if o.changed {
+                        sh_record_run(o, preset)
+                    }
+                    sh_repl_result(o, preset)
+                }
+                continue
+            }
+            sh_write("  hmm, that does not look like a link — paste one starting with http:// or https://, or type 'help'\n\n")
+            continue
+        }
+        sh_write("\n")
+        break
+    }
+    sh_write("  Bye — stay private.\n\n")
+    0u8
+}
+
 fn sh_cli() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args: Vec<str> = std.os.args()
     if args.len() == 0u64 {
+        if std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32) {
+            return sh_cmd_repl(.Balanced, 10u64, false)
+        }
         sh_write(sh_help_text())
         return 0u8
     }

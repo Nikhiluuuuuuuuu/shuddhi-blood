@@ -15,17 +15,64 @@ This repository is a ground-up Blood port of the [Shuddhi](https://github.com/Ni
 | **Upstream URLBench (10,773 stratified URLs)** | **10,773 / 10,773 byte-exact matches** — 0 breakage, 0 missed, 0 mismatches |
 | **Curated edge-case corpus (173 fixtures)** | **173 / 173** exact matches |
 | **Presets verified against the Rust oracle** | `conservative` · `balanced` · `strict` · `share_ready` — all **100%** (43,784 differential comparisons) |
-| **Latency (p50 / p99)** on the 10,773-URL suite, same machine | **25.5 µs / 37.8 µs** avg **24.2 µs** (~41k URLs/s) |
+| **Latency (p50 / p99)** on the 10,773-URL suite, same machine | **25.4 µs / 39.1 µs** avg **25.6 µs** (~39k URLs/s) |
 | **Rust reference** on the same suite, same machine | 29.4 µs / 50.8 µs |
-| **CLI binary** | **~578 KiB / 591 KB** (`shuddhi`), zero runtime dependencies |
+| **CLI binary** | **~592 KiB / 607 KB** (`shuddhi`), zero runtime dependencies |
 | **Test suite** | 37 tests (`blood test`) |
-| **Source** | ~6,660 lines of Blood (6,022 engine incl. 37 tests · 638 CLI) |
+| **Source** | ~6,850 lines of Blood (6,022 engine incl. 37 tests · 829 CLI) |
 
 > Numbers measured on the ARM64 Oracle VM used to build this repository, 5 iterations over the 10,773-URL suite (run-to-run variance ≈ ±10%). The parity result is deterministic.
 
 ---
 
-## Quick start
+## Install
+
+Prebuilt binaries and installers are attached to every [release](https://github.com/Nikhiluuuuuuuuu/shuddhi-blood/releases/latest). Shuddhi is a command-line tool: on Windows the installer (or the portable `.exe`) provides a `shuddhi` command and a Start Menu shortcut; launching it with no arguments opens an **interactive prompt window** where you paste a link and press Enter.
+
+### Windows (x64)
+
+* **Installer (recommended):** download `Shuddhi-Setup-<version>.exe` from the [latest release](https://github.com/Nikhiluuuuuuuuu/shuddhi-blood/releases/latest). It installs per-user into `%LOCALAPPDATA%\Programs\Shuddhi`, adds `shuddhi` to your PATH, creates Start Menu and Desktop shortcuts, registers an uninstaller, and needs no admin rights. If SmartScreen warns about an unsigned app, pick **More info → Run anyway**.
+* **PowerShell one-liner:**
+
+  ```powershell
+  irm https://raw.githubusercontent.com/Nikhiluuuuuuuuu/shuddhi-blood/main/scripts/install.ps1 | iex
+  ```
+
+* **Portable:** `shuddhi-windows-x64.zip` (or the bare `shuddhi-windows-x64.exe`). The binary links the MSVC runtime statically and imports only inbox Windows DLLs, so it starts on a clean Windows 10/11 without the VC++ redistributable.
+* Open a **new** terminal afterwards and run `shuddhi help` — or just `shuddhi` for the interactive prompt.
+
+### Linux
+
+```sh
+# Debian / Ubuntu (amd64 or arm64)
+sudo dpkg -i shuddhi_<version>_amd64.deb        # or shuddhi_<version>_arm64.deb
+shuddhi --version
+
+# One-liner for any distro (Linux x64/arm64, macOS arm64) — installs to ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/Nikhiluuuuuuuuu/shuddhi-blood/main/scripts/install.sh | sh
+
+# Portable tarball
+tar -xzf shuddhi-linux-x64.tar.gz && ./shuddhi-linux-x64/install.sh
+```
+
+### macOS (Apple Silicon)
+
+* `Shuddhi-<version>.pkg` installs `/usr/local/bin/shuddhi`; or unzip `shuddhi-macos.zip` and run `./install.sh`.
+* The binaries are unsigned; if Gatekeeper complains: `xattr -d com.apple.quarantine /usr/local/bin/shuddhi`.
+* Intel Macs: build from source (`blood build --release shuddhi.main -o shuddhi`).
+
+### First run
+
+```sh
+shuddhi "https://youtu.be/dQw4w9WgXcQ?si=ShareTok&t=42&utm_source=social"
+# https://youtu.be/dQw4w9WgXcQ?t=42
+shuddhi explain "https://…"
+shuddhi          # interactive prompt: paste links, "preset strict", "explain <url>", "exit"
+```
+
+---
+
+## Build from source
 
 Requirements: [Blood 0.0.30](https://github.com/anomalyco/blood) and Clang 16+ (`blood --version`). The CLI needs no external packages, no UI libraries, no network.
 
@@ -165,7 +212,7 @@ Per-host `allow` / `deny` verdicts (`~/.local/share/shuddhi/memory.tsv`) overrid
 | strict | 173 / 173 | 10,773 / 10,773 |
 | share_ready | 173 / 173 | 10,773 / 10,773 |
 
-* Latency is measured by `shuddhi bench` (per-URL `std.perf.now_ns()` around `sh_clean_url`, then percentiles). Reference numbers come from the upstream Rust `shuddhi-bench` binary on the same machine and suite: p50 29.4 µs, p99 50.8 µs. Blood: p50 25.5 µs, p99 37.8 µs, avg 24.2 µs (~41k URLs/s).
+* Latency is measured by `shuddhi bench` (per-URL `std.perf.now_ns()` around `sh_clean_url`, then percentiles). Reference numbers come from the upstream Rust `shuddhi-bench` binary on the same machine and suite: p50 29.4 µs, p99 50.8 µs. Blood: p50 25.4 µs, p99 39.1 µs, avg 25.6 µs (~39k URLs/s).
 
 Reproduce everything:
 
@@ -199,7 +246,17 @@ shuddhi-blood/
 ├── data/
 │   ├── url_corpus.json      # 173 curated fixture cases (from upstream Shuddhi, MIT)
 │   └── urlbench_10773.json  # 10,773-case stratified URLBench suite (exported from upstream, MIT)
-├── scripts/verify.sh        # end-to-end verification
+├── packaging/
+│   ├── windows/shuddhi.nsi  # NSIS per-user installer (Start Menu, PATH, uninstaller)
+│   ├── windows/win-clang.sh # x86_64 Windows cross build with static MSVC runtime
+│   ├── linux/build-deb.sh   # .deb builder (amd64 / arm64) + bash/zsh completions
+│   └── macos/build-pkg.sh   # .pkg installer + portable .zip
+├── scripts/
+│   ├── install.sh           # curl-able installer (Linux / macOS)
+│   ├── install.ps1          # PowerShell installer (Windows)
+│   ├── package-linux.sh     # binary + tar.gz + zip + .deb
+│   ├── install-xwin.sh      # fetch xwin (MSVC CRT + Windows SDK) for cross builds
+│   └── verify.sh            # end-to-end verification
 ├── Makefile
 └── NOTICE.md / LICENSE
 ```
@@ -210,8 +267,8 @@ shuddhi-blood/
 
 The original Rust project is a full platform product. This Blood edition deliberately ports the **purification engine and CLI** only:
 
-* **In scope**: the complete 5-layer engine, text scanning, presets, learning-memory overrides, explain/JSON reporting, benchmarks, and the `shuddhi` CLI.
-* **Not in scope (not added)**: desktop dashboard/GUI, system-tray daemon, clipboard watcher, global hotkey, OS notifications, link broker, autostart, self-updater, signed rule packs (`rules.shuddhi`), Clean-Probe network verification / OHTTP relay, browser extension, WASM / UniFFI / Python / npm bindings, QR scanner, installers. The engine performs no network I/O.
+* **In scope**: the complete 5-layer engine, text scanning, presets, learning-memory overrides, explain/JSON reporting, benchmarks, the `shuddhi` CLI and its interactive prompt.
+* **Not in scope (not added)**: desktop dashboard/GUI (the app is a terminal program only), system-tray daemon, clipboard watcher, global hotkey, OS notifications, link broker, autostart, self-updater, signed rule packs (`rules.shuddhi`), Clean-Probe network verification / OHTTP relay, browser extension, WASM / UniFFI / Python / npm bindings, QR scanner, installers. The engine performs no network I/O.
 * **Benchmarks** are single-machine measurements on an ARM64 Oracle Cloud VM; treat them as indicative rather than a universal ranking.
 * **Parity** is verified against the upstream engine on the upstream URLBench suite and fixture corpus across all presets. URLs outside those distributions are handled by the same ported rules, which are a faithful (not line-identical) reimplementation of the Rust code.
 

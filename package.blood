@@ -2,7 +2,7 @@
 /// Core engine lives in `core/` (namespace `shuddhi`), entry `shuddhi.main`.
 Package {
     name: "shuddhi"
-    version: "0.6.0"
+    version: "0.6.1"
     entry: "shuddhi.main"
     caps: [.Stdio, .Fs, .Env]
 }
