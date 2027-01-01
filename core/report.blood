@@ -1,0 +1,328 @@
+/// Report rendering: human explain views, JSON serialization and benchmark
+/// corpus types.
+namespace shuddhi
+
+/// One fixture case from the shared URL corpus (`name`, `input`, `expected`, `expect_changed`).
+@derive(std.Json)
+pub struct CorpusCase {
+    pub name: str
+    pub input: str
+    pub expected: str
+    pub expect_changed: bool
+}
+
+/// ANSI paint helper (no-op when `color` is false).
+pub fn sh_paint(s: str, code: str, color: bool) -> str {
+    if !color {
+        return s.clone()
+    }
+    "\u{1B}[${code}m${s}\u{1B}[0m"
+}
+
+fn sh_pad_right(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    let n: u64 = s.len()
+    while n < width {
+        out.push(" ")
+        n += 1u64
+    }
+    out
+}
+
+fn sh_pad_left(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out: str = ""
+    let n: u64 = width - s.len()
+    while n > 0u64 {
+        out.push(" ")
+        n -= 1u64
+    }
+    out.push(s)
+    out
+}
+
+/// Formats a value with three decimals.
+pub fn sh_fmt3(x: f32) -> str {
+    let scaled: i64 = (x * 1000.0 + 0.5).to_i64()
+    let whole: i64 = scaled / 1000i64
+    let frac: i64 = scaled % 1000i64
+    if frac < 0i64 {
+        "${whole}.${-frac}"
+    } else if frac < 10i64 {
+        "${whole}.00${frac}"
+    } else if frac < 100i64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+/// Formats bytes with binary units.
+pub fn sh_fmt_bytes(n: i64) -> str {
+    if n < 1024i64 {
+        return "${n} B"
+    }
+    if n < 1_048_576i64 {
+        return "${sh_fmt2(n.to_f32() / 1024.0)} KB"
+    }
+    "${sh_fmt2(n.to_f32() / 1_048_576.0)} MB"
+}
+
+/// Formats nanoseconds as microseconds or milliseconds.
+pub fn sh_fmt_ns(ns: u64) -> str {
+    if ns < 1_000_000u64 {
+        return "${sh_fmt2(ns.to_f32() / 1000.0)} µs"
+    }
+    "${sh_fmt2(ns.to_f32() / 1_000_000.0)} ms"
+}
+
+/// Escapes a string for JSON output (control characters, quotes, backslash).
+pub fn sh_json_escape(s: str) -> str {
+    let out: str = ""
+    out.reserve(s.len() + 8u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+            i += 1u64
+        } else if b == 92u8 {
+            out.push("\\\\")
+            i += 1u64
+        } else if b == 10u8 {
+            out.push("\\n")
+            i += 1u64
+        } else if b == 13u8 {
+            out.push("\\r")
+            i += 1u64
+        } else if b == 9u8 {
+            out.push("\\t")
+            i += 1u64
+        } else if b < 32u8 {
+            out.push("\\u00")
+            let hi: u8 = b / 16u8
+            let lo: u8 = b % 16u8
+            out.push_scalar((if hi < 10u8 { hi + 48u8 } else { hi + 87u8 }).to_u32())
+            out.push_scalar((if lo < 10u8 { lo + 48u8 } else { lo + 87u8 }).to_u32())
+            i += 1u64
+        } else if b < 128u8 {
+            out.push_scalar(b.to_u32())
+            i += 1u64
+        } else {
+            let len: u64 = 1u64
+            if b >= 240u8 {
+                len = 4u64
+            } else if b >= 224u8 {
+                len = 3u64
+            } else if b >= 192u8 {
+                len = 2u64
+            }
+            let take: u64 = if i + len > s.len() { s.len() - i } else { len }
+            out.push(s[i..i + take])
+            i += take
+        }
+    }
+    out
+}
+
+fn sh_rec_json(r: view ParamRecord) -> str {
+    let out: str = "{"
+    out.push("\"key\":\"${sh_json_escape(r.key)}\"")
+    out.push(",\"value\":\"${sh_json_escape(r.value_preview)}\"")
+    out.push(",\"location\":\"${sh_json_escape(r.location)}\"")
+    out.push(",\"label\":\"${sh_label_name(r.label)}\"")
+    out.push(",\"confidence\":${sh_fmt3(r.confidence)}")
+    out.push(",\"entropy_bits\":${sh_fmt3(r.entropy_bits)}")
+    out.push(",\"source\":\"${sh_source_name(r.source)}\"")
+    out.push(",\"reason\":\"${sh_json_escape(r.reason)}\"")
+    out.push(",\"impact\":\"${sh_impact_name(r.impact)}\"")
+    out.push("}")
+    out
+}
+
+/// Full JSON representation of one cleaning outcome.
+pub fn sh_outcome_json(o: view CleanOutcome, preset: Preset, color: bool) -> str {
+    let _ = color
+    let out: str = "{"
+    out.push("\"original\":\"${sh_json_escape(o.original)}\"")
+    out.push(",\"cleaned\":\"${sh_json_escape(o.cleaned)}\"")
+    out.push(",\"changed\":${o.changed}")
+    out.push(",\"valid\":${o.valid}")
+    out.push(",\"signed\":${o.signed}")
+    out.push(",\"wrapped\":${o.wrapped}")
+    out.push(",\"host\":\"${sh_json_escape(o.host)}\"")
+    out.push(",\"preset\":\"${sh_preset_name(preset)}\"")
+    out.push(",\"elapsed_ns\":${o.elapsed_ns}")
+    out.push(",\"bytes_saved\":${o.bytes_saved}")
+    out.push(",\"removed\":[")
+    for i in 0..o.removed.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        if o.removed.get_view(i) is .Some(r) {
+            out.push(sh_rec_json(r))
+        }
+    }
+    out.push("]")
+    out.push(",\"kept\":[")
+    for i in 0..o.kept.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        if o.kept.get_view(i) is .Some(r) {
+            out.push(sh_rec_json(r))
+        }
+    }
+    out.push("]")
+    out.push(",\"hops\":[")
+    for i in 0..o.unwrapped_hops.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        if o.unwrapped_hops.get_view(i) is .Some(h) {
+            out.push("\"${sh_json_escape(h)}\"")
+        }
+    }
+    out.push("]")
+    out.push(",\"warnings\":[")
+    for i in 0..o.warnings.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        if o.warnings.get_view(i) is .Some(w) {
+            out.push("{\"kind\":\"${sh_json_escape(w.kind)}\",\"host\":\"${sh_json_escape(w.host)}\",\"message\":\"${sh_json_escape(w.message)}\"}")
+        }
+    }
+    out.push("]}")
+    out
+}
+
+/// JSON representation of a text-cleaning outcome.
+pub fn sh_text_outcome_json(t: view TextOutcome, preset: Preset) -> str {
+    let out: str = "{"
+    out.push("\"original\":\"${sh_json_escape(t.original)}\"")
+    out.push(",\"cleaned\":\"${sh_json_escape(t.cleaned)}\"")
+    out.push(",\"changed\":${t.changed}")
+    out.push(",\"preset\":\"${sh_preset_name(preset)}\"")
+    out.push(",\"urls_found\":${t.urls_found}")
+    out.push(",\"urls_cleaned\":${t.urls_cleaned}")
+    out.push(",\"total_params_removed\":${t.total_params_removed}")
+    out.push(",\"reports\":[")
+    for i in 0..t.reports.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        if t.reports.get_view(i) is .Some(r) {
+            out.push(sh_outcome_json(r, preset, false))
+        }
+    }
+    out.push("]}")
+    out
+}
+
+/// Rich human-readable explanation of one cleaning outcome.
+pub fn sh_explain_human(o: view CleanOutcome, preset: Preset, color: bool) -> str {
+    let out: str = ""
+    let c_title: str = sh_paint("◆ Shuddhi", "1;36", color)
+    let c_dim: str = "90"
+    let c_green: str = "32"
+    let c_red: str = "31"
+    let c_amber: str = "33"
+
+    out.push("${c_title}  ${sh_paint("link purification report", c_dim, color)}\n")
+    out.push("  preset ${sh_paint(sh_preset_name(preset), "36", color)}")
+    out.push("  ·  ${sh_fmt_ns(o.elapsed_ns)}")
+    if o.bytes_saved > 0i64 {
+        out.push("  ·  ${o.bytes_saved} bytes saved")
+    }
+    out.push("\n\n")
+
+    if !o.valid {
+        out.push("  ${sh_paint("✗ not an http(s) URL — nothing to clean", c_amber, color)}\n")
+        out.push("  input  ${sh_display_safe(sh_preview(o.original, 120u64))}\n")
+        return out
+    }
+
+    out.push("  ${sh_paint("in ", c_dim, color)}  ${sh_display_safe(sh_preview(o.original, 150u64))}\n")
+    if o.changed {
+        out.push("  ${sh_paint("out", c_dim, color)}  ${sh_paint(sh_display_safe(sh_preview(o.cleaned, 150u64)), "1;32", color)}\n")
+    } else {
+        out.push("  ${sh_paint("out", c_dim, color)}  ${sh_paint("already clean — left untouched", c_green, color)}\n")
+    }
+    out.push("\n")
+
+    // Pipeline summary.
+    out.push("  ${sh_paint("pipeline", "1", color)}\n")
+    out.push("    ${sh_paint("✓", c_green, color)} layer 1  guardrails   ${if o.signed { "signed URL — all parameters preserved" } else { "security · workflow · functional checks" }}\n")
+    out.push("    ${sh_paint("✓", c_green, color)} layer 2  unwrapper    ${if o.wrapped { "${o.unwrapped_hops.len()} hop(s) unwrapped" } else { "no wrapper found" }}\n")
+    out.push("    ${sh_paint("✓", c_green, color)} layer 3  classifier   ${o.removed.len()} removed · ${o.kept.len()} kept\n")
+    out.push("    ${sh_paint("✓", c_green, color)} layer 4  memory/prior ${o.host}\n")
+    out.push("\n")
+
+    if o.removed.len() > 0u64 {
+        out.push("  ${sh_paint("removed (${o.removed.len()})", "1;31", color)}\n")
+        for i in 0..o.removed.len() {
+            if o.removed.get_view(i) is .Some(r) {
+                let key_s: str = sh_pad_right(sh_preview(r.key, 24u64), 26u64)
+                let val_s: str = sh_pad_right(sh_preview(r.value_preview, 22u64), 24u64)
+                let src_s: str = sh_pad_right(sh_source_name(r.source), 18u64)
+                out.push("    ${sh_paint("−", c_red, color)} ${key_s} ${sh_paint(val_s, c_dim, color)} ${sh_paint(src_s, "35", color)} ${sh_fmt2(r.confidence)}  ${sh_display_safe(sh_preview(r.reason, 84u64))}\n")
+            }
+        }
+        out.push("\n")
+    }
+    if o.kept.len() > 0u64 {
+        out.push("  ${sh_paint("kept (${o.kept.len()})", "1;32", color)}\n")
+        for i in 0..o.kept.len() {
+            if o.kept.get_view(i) is .Some(r) {
+                let key_s: str = sh_pad_right(sh_preview(r.key, 24u64), 26u64)
+                let val_s: str = sh_pad_right(sh_preview(r.value_preview, 22u64), 24u64)
+                let src_s: str = sh_pad_right(sh_source_name(r.source), 18u64)
+                out.push("    ${sh_paint("+", c_green, color)} ${key_s} ${sh_paint(val_s, c_dim, color)} ${sh_paint(src_s, "35", color)} ${sh_fmt2(r.confidence)}  ${sh_display_safe(sh_preview(r.reason, 84u64))}\n")
+            }
+        }
+        out.push("\n")
+    }
+    if o.unwrapped_hops.len() > 0u64 {
+        out.push("  ${sh_paint("hops", "1", color)}\n")
+        for i in 0..o.unwrapped_hops.len() {
+            if o.unwrapped_hops.get_view(i) is .Some(h) {
+                out.push("    ${i + 1u64}. ${h}\n")
+            }
+        }
+        out.push("\n")
+    }
+    if o.warnings.len() > 0u64 {
+        out.push("  ${sh_paint("warnings", "1;33", color)}\n")
+        for i in 0..o.warnings.len() {
+            if o.warnings.get_view(i) is .Some(w) {
+                let tag_c: str = if w.kind == "homograph" { "1;31" } else { c_amber }
+                out.push("    ${sh_paint("!", tag_c, color)} ${sh_paint(w.kind, tag_c, color)} ${w.host} — ${w.message}\n")
+            }
+        }
+        out.push("\n")
+    }
+    // Privacy note for identity leaks.
+    let leaks: u64 = 0u64
+    for i in 0..o.removed.len() {
+        if o.removed.get_view(i) is .Some(r) {
+            if r.impact is .IdentityLeak && !(r.source is .Hygiene) {
+                leaks += 1u64
+            }
+        }
+    }
+    if leaks > 0u64 {
+        out.push("  ${sh_paint("privacy", "1", color)}  ${leaks} identity-leaking token(s) removed — the sharer account is no longer linked.\n")
+    }
+    out
+}
+
+/// One-line summary for batch text cleaning.
+pub fn sh_text_summary(t: view TextOutcome) -> str {
+    if !t.changed {
+        return "no tracking parameters found (${t.urls_found} URL(s) scanned)\n"
+    }
+    "cleaned ${t.urls_cleaned}/${t.urls_found} URL(s), removed ${t.total_params_removed} parameter(s)\n"
+}

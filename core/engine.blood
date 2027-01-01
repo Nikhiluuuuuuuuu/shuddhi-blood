@@ -1,0 +1,642 @@
+/// Layer 5 pipeline: option/redirect/hygiene handling, guardrails, domain
+/// priors, the calibrated classifier, two-pass sibling propagation and
+/// lossless rebuilding.
+namespace shuddhi
+
+fn sh_infer_impact(host: str, k: str) -> Impact {
+    // Share-sheet identity tokens that connect the sharer's account to viewers.
+    if k == "si" || k == "igsh" || k == "igshid" || k == "share_id" || k == "lipi" || k == "_r" || k == "_t" || k == "sfnsn" || k == "mibextid" || k == "rdt" || k == "xmt" || k == "dlsi" || k == "lipi" || k == "origin" {
+        return .IdentityLeak
+    }
+    if (k == "s" || k == "t") && (sh_host_is_or_subdomain(host, "x.com") || sh_host_is_or_subdomain(host, "twitter.com") || sh_host_is_or_subdomain(host, "fxtwitter.com") || sh_host_is_or_subdomain(host, "vxtwitter.com")) {
+        return .IdentityLeak
+    }
+    if k == "share_token" || k == "sharer_uid" {
+        return .IdentityLeak
+    }
+    .StandardTracker
+}
+
+fn sh_is_empty_fragment(p: view UrlParts) -> bool {
+    p.has_fragment && p.fragment.len() == 0u64
+}
+
+fn sh_has_warning(warnings: view Vec<CleanWarning>, host: str, kind: str) -> bool {
+    for i in 0..warnings.len() {
+        if warnings.get_view(i) is .Some(w) {
+            if w.host == host && w.kind == kind {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn sh_wm_record(count: u64) -> ParamRecord {
+    ParamRecord {
+        key: "unicode_watermark"
+        value_preview: "${count} invisible codepoint(s)"
+        location: "unicode"
+        label: .Tracking
+        confidence: 1.0
+        entropy_bits: 0.0
+        source: .Hygiene
+        reason: "stripped invisible zero-width Unicode watermark / bidi control characters"
+        impact: .IdentityLeak
+    }
+}
+
+fn sh_wrapper_record(hops: view Vec<str>) -> ParamRecord {
+    let joined: str = ""
+    for i in 0..hops.len() {
+        if i > 0u64 {
+            joined.push(" -> ")
+        }
+        if hops.get_view(i) is .Some(h) {
+            joined.push(h)
+        }
+    }
+    ParamRecord {
+        key: "wrapper"
+        value_preview: sh_preview(joined, 96u64)
+        location: "wrapper"
+        label: .Tracking
+        confidence: 0.99
+        entropy_bits: 0.0
+        source: .Unwrapper
+        reason: "unwrapped redirect/AMP tracking hop"
+        impact: .StandardTracker
+    }
+}
+
+fn sh_kept_signed_records(segs: [QuerySeg]) -> Vec<ParamRecord> {
+    let kept: Vec<ParamRecord> = []
+    for seg in segs {
+        kept.push(ParamRecord {
+            key: seg.key.clone()
+            value_preview: sh_preview(seg.value, 28u64)
+            location: "query"
+            label: .Functional
+            confidence: 0.99
+            entropy_bits: 0.0
+            source: .Guardrail
+            reason: "signed URL guardrail: cryptographically signed parameters are preserved"
+            impact: .FunctionalPreserved
+        })
+    }
+    kept
+}
+
+fn sh_kept_record(key: str, value: str, label: Label, confidence: f32, entropy_bits: f32, source: Source, reason: str, impact: Impact) -> ParamRecord {
+    ParamRecord {
+        key: key.clone()
+        value_preview: sh_preview(value, 28u64)
+        location: "query"
+        label
+        confidence
+        entropy_bits
+        source
+        reason: reason.clone()
+        impact
+    }
+}
+
+fn sh_removed_record(key: str, value: str, confidence: f32, entropy_bits: f32, source: Source, reason: str, impact: Impact) -> ParamRecord {
+    ParamRecord {
+        key: key.clone()
+        value_preview: sh_preview(value, 28u64)
+        location: "query"
+        label: .Tracking
+        confidence
+        entropy_bits
+        source
+        reason: reason.clone()
+        impact
+    }
+}
+
+fn sh_active_has_stem(active: str, stem: str) -> bool {
+    if active.len() == 0u64 || stem.len() != 3u64 {
+        return false
+    }
+    let needle: str = "|${stem}|"
+    sh_find_from(active, needle, 0u64) is .Some(_)
+}
+
+fn sh_active_add(active: str, stem: str) -> str {
+    if stem.len() != 3u64 || sh_active_has_stem(active, stem) {
+        return active.clone()
+    }
+    let out: str = ""
+    out.reserve(active.len() + 5u64)
+    out.push(active)
+    out.push("|")
+    out.push(stem)
+    out.push("|")
+    out
+}
+
+/// Copies an audit record from a borrowed view.
+pub fn sh_copy_record(r: view ParamRecord) -> ParamRecord {
+    ParamRecord {
+        key: r.key.clone()
+        value_preview: r.value_preview.clone()
+        location: r.location.clone()
+        label: r.label
+        confidence: r.confidence
+        entropy_bits: r.entropy_bits
+        source: r.source
+        reason: r.reason.clone()
+        impact: r.impact
+    }
+}
+
+fn sh_cohort_max(segs: [QuerySeg]) -> u64 {
+    if segs.len() < 2u64 {
+        return 0u64
+    }
+    let prefixes: Vec<str> = []
+    for seg in segs {
+        let k: str = sh_ascii_lower(seg.key)
+        if k.len() >= 4u64 && k.byte(0u64) != 95u8 {
+            prefixes.push(k[0u64..3u64].clone())
+        }
+    }
+    let best: u64 = 0u64
+    for i in 0..prefixes.len() {
+        let p: str = prefixes[i]
+        let n: u64 = 0u64
+        for j in 0..prefixes.len() {
+            if prefixes[j] == p {
+                n += 1u64
+            }
+        }
+        if n > best {
+            best = n
+        }
+    }
+    best
+}
+
+fn sh_new_parts(p: view UrlParts) -> UrlParts {
+    UrlParts {
+        scheme: p.scheme.clone()
+        userinfo: p.userinfo.clone()
+        host: p.host.clone()
+        port: p.port.clone()
+        path: p.path.clone()
+        query: p.query.clone()
+        has_query: p.has_query
+        fragment: p.fragment.clone()
+        has_fragment: p.has_fragment
+    }
+}
+
+/// The full single-URL purification pipeline (pure, deterministic).
+pub fn sh_clean_url(raw: str, opts: Options) -> CleanOutcome {
+    let empty: Map<str, Verdict> = Map.new<str, Verdict>()
+    sh_clean_url_with_memory(raw, opts, empty)
+}
+
+/// Purification pipeline with an on-device learning memory map
+/// (`host|key -> Verdict`).
+pub fn sh_clean_url_with_memory(raw: str, opts: Options, memory: view Map<str, Verdict>) -> CleanOutcome {
+    let started: u64 = std.perf.now_ns()
+    let trimmed: str = raw.trim().clone()
+    let (dewatermarked, wm_count) = sh_strip_invisible(trimmed)
+
+    let removed: Vec<ParamRecord> = []
+    let kept_records: Vec<ParamRecord> = []
+    let hops: Vec<str> = []
+    let warnings: Vec<CleanWarning> = []
+
+    let parsed_opt: Option<UrlParts> = sh_parse_url(dewatermarked)
+    if parsed_opt is .None {
+        return CleanOutcome {
+            original: trimmed.clone()
+            cleaned: trimmed.clone()
+            changed: false
+            removed
+            kept: kept_records
+            unwrapped_hops: hops
+            warnings
+            wrapped: false
+            signed: false
+            elapsed_ns: std.perf.now_ns() - started
+            bytes_saved: 0i64
+            host: ""
+            input_kind: "url"
+            valid: false
+        }
+    }
+    let parsed: UrlParts = parsed_opt ?? sh_new_parts(UrlParts { scheme: "", userinfo: "", host: "", port: "", path: "", query: "", has_query: false, fragment: "", has_fragment: false })
+
+    if sh_inspect_host_homograph(parsed.host) is .Some(w) {
+        warnings.push(CleanWarning { kind: w.kind, host: w.host, message: w.message })
+    }
+
+    // Abort whole-URL modification if the incoming URL itself is signed.
+    let pre_segs: Vec<QuerySeg> = sh_parse_query(parsed.query)
+    if sh_signed_context(parsed, pre_segs) {
+        if wm_count > 0u64 {
+            removed.push(sh_wm_record(wm_count))
+        }
+        let kept_signed: Vec<ParamRecord> = sh_kept_signed_records(pre_segs)
+        for r in kept_signed {
+            kept_records.push(sh_copy_record(r))
+        }
+        let cleaned_signed: str = if wm_count > 0u64 { dewatermarked.clone() } else { trimmed.clone() }
+        let changed_signed: bool = wm_count > 0u64
+        return CleanOutcome {
+            original: trimmed.clone()
+            cleaned: cleaned_signed.clone()
+            changed: changed_signed
+            removed
+            kept: kept_records
+            unwrapped_hops: hops
+            warnings
+            wrapped: false
+            signed: true
+            elapsed_ns: std.perf.now_ns() - started
+            bytes_saved: trimmed.len().to_i64() - cleaned_signed.len().to_i64()
+            host: parsed.host.clone()
+            input_kind: "url"
+            valid: true
+        }
+    }
+
+    // Layer 2: structural redirect / AMP unwrapping.
+    let unwrap: UnwrapResult = sh_unwrap_loop(dewatermarked, opts.max_unwrap_depth)
+    let wrapped: bool = unwrap.changed
+    for h in unwrap.hops {
+        hops.push(h.clone())
+    }
+    let working: UrlParts = parsed
+    if wrapped {
+        if sh_parse_url(unwrap.url) is .Some(target) {
+            working = target
+        }
+    }
+    let was_dewatermarked: bool = wm_count > 0u64
+    if was_dewatermarked {
+        removed.push(sh_wm_record(wm_count))
+    }
+    if wrapped {
+        removed.push(sh_wrapper_record(hops))
+    }
+    if sh_inspect_host_homograph(working.host) is .Some(w) {
+        if !sh_has_warning(warnings, w.host, w.kind) {
+            warnings.push(CleanWarning { kind: w.kind, host: w.host, message: w.message })
+        }
+    }
+
+    // Short-circuit if the unwrapped target itself is signed.
+    let post_segs: Vec<QuerySeg> = sh_parse_query(working.query)
+    if sh_signed_context(working, post_segs) {
+        let kept_signed: Vec<ParamRecord> = sh_kept_signed_records(post_segs)
+        for r in kept_signed {
+            kept_records.push(sh_copy_record(r))
+        }
+        let changed_post: bool = wrapped || wm_count > 0u64
+        let cleaned_post: str = if changed_post { sh_render_url(working) } else { trimmed.clone() }
+        return CleanOutcome {
+            original: trimmed.clone()
+            cleaned: cleaned_post.clone()
+            changed: changed_post
+            removed
+            kept: kept_records
+            unwrapped_hops: hops
+            warnings
+            wrapped
+            signed: true
+            elapsed_ns: std.perf.now_ns() - started
+            bytes_saved: trimmed.len().to_i64() - cleaned_post.len().to_i64()
+            host: working.host.clone()
+            input_kind: "url"
+            valid: true
+        }
+    }
+
+    // Layer 3-5: query parameter evaluation.
+    let query_delim: str = sh_query_delim(working.query)
+    let segs: Vec<QuerySeg> = sh_parse_query(working.query)
+    let seg_count: u64 = segs.len()
+    let path_lower: str = sh_ascii_lower(working.path)
+    let auth_ctx: bool = sh_auth_context(path_lower, segs)
+    let ctx: UrlCtx = sh_build_ctx(working, segs, false, auth_ctx)
+    ctx.shared_prefix_cohort_max = sh_cohort_max(segs)
+    let initial_siblings: u64 = ctx.known_tracking_siblings
+
+    let kept_segs: Vec<QuerySeg> = []
+    let pass_pos: Vec<u64> = []
+    let pass_key: Vec<str> = []
+    let pass_val: Vec<str> = []
+    let pass_idx: Vec<u64> = []
+
+    for i in 0..seg_count {
+        let seg: view QuerySeg = segs.get_view(i) ?? continue
+        let k_lower: str = sh_ascii_lower(seg.key)
+        let value: str = seg.value.clone()
+        let kept_decision: bool = false
+        let strip_decision: bool = false
+
+        // Layer 1a: security guardrails.
+        if sh_security_guardrail(ctx, k_lower) is .Some(reason) {
+            kept_records.push(sh_kept_record(seg.key, value, .Functional, 0.99, 0.0, .Guardrail, reason, .FunctionalPreserved))
+            kept_decision = true
+        }
+        // Layer 5a: learned user allow/strip override.
+        if !kept_decision && !strip_decision {
+            let mk: str = sh_memory_key(ctx.host, k_lower)
+            if memory.lookup(mk) is .Some(v) {
+                if v is .Allow {
+                    kept_records.push(sh_kept_record(seg.key, value, .Functional, 0.99, 0.0, .Memory, "preserved by on-device learning memory", .FunctionalPreserved))
+                    kept_decision = true
+                } else {
+                    removed.push(sh_removed_record(seg.key, value, 0.96, 0.0, .Memory, "stripped by on-device learning memory", sh_infer_impact(ctx.host, k_lower)))
+                    strip_decision = true
+                    ctx.known_tracking_siblings += 1u64
+                }
+            }
+        }
+        // Layer 2.5a: strictly parsed domain priors.
+        if !kept_decision && !strip_decision {
+            if sh_domain_prior(ctx, k_lower, value) is .Some(prior) {
+                if prior.kind is .Protect {
+                    kept_records.push(sh_kept_record(seg.key, value, .Functional, 0.99, 0.0, .Guardrail, prior.reason, .FunctionalPreserved))
+                    kept_decision = true
+                } else {
+                    removed.push(sh_removed_record(seg.key, value, 0.97, 0.0, .Prior, prior.reason, sh_infer_impact(ctx.host, k_lower)))
+                    strip_decision = true
+                    ctx.known_tracking_siblings += 1u64
+                    let morph_stem: KeyMorph = sh_key_morph(k_lower)
+                    ctx.active_stems = sh_active_add(ctx.active_stems, morph_stem.stem3)
+                }
+            }
+        }
+        // Layer 1b: workflow/capability guardrails.
+        if !kept_decision && !strip_decision {
+            if sh_workflow_guardrail(ctx, k_lower, value, false, 0.0) is .Some(reason) {
+                kept_records.push(sh_kept_record(seg.key, value, .Functional, 0.99, 0.0, .Guardrail, reason, .FunctionalPreserved))
+                kept_decision = true
+            }
+        }
+        // Layer 1c: functional state guardrails.
+        if !kept_decision && !strip_decision {
+            if sh_functional_guardrail(ctx, k_lower, value) is .Some(reason) {
+                kept_records.push(sh_kept_record(seg.key, value, .Functional, 0.99, 0.0, .Guardrail, reason, .FunctionalPreserved))
+                kept_decision = true
+            }
+        }
+
+        // Layer 3: calibrated classifier.
+        if !kept_decision && !strip_decision {
+            let decision: Decision = sh_classify(ctx, seg.key, value, i, opts.preset)
+            match decision.label {
+                .Tracking => {
+                    let impact: Impact = if decision.features.values[13] > 0.5 {
+                        .IdentityLeak
+                    } else {
+                        sh_infer_impact(ctx.host, k_lower)
+                    }
+                    removed.push(sh_removed_record(seg.key, value, decision.probability, decision.entropy_bits, .Classifier, decision.reason, impact))
+                    strip_decision = true
+                    ctx.known_tracking_siblings += 1u64
+                    ctx.active_stems = sh_active_add(ctx.active_stems, decision.features.stem3)
+                }
+                .Uncertain => {
+                    let pos: u64 = kept_records.len()
+                    kept_records.push(sh_kept_record(seg.key, value, .Uncertain, decision.probability, decision.entropy_bits, .Classifier, decision.reason, .FunctionalPreserved))
+                    kept_decision = true
+                    pass_pos.push(pos)
+                    pass_key.push(seg.key.clone())
+                    pass_val.push(value.clone())
+                    pass_idx.push(i)
+                }
+                .Functional => {
+                    let pos: u64 = kept_records.len()
+                    kept_records.push(sh_kept_record(seg.key, value, .Functional, 1.0 - decision.probability, decision.entropy_bits, .Classifier, decision.reason, .FunctionalPreserved))
+                    kept_decision = true
+                    pass_pos.push(pos)
+                    pass_key.push(seg.key.clone())
+                    pass_val.push(value.clone())
+                    pass_idx.push(i)
+                }
+            }
+        }
+
+        // Record the kept segment for lossless rebuild.
+        if !strip_decision {
+            let _ = kept_decision
+            kept_segs.push(QuerySeg {
+                raw: seg.raw.clone()
+                key: seg.key.clone()
+                value: seg.value.clone()
+                has_eq: seg.has_eq
+            })
+        }
+    }
+
+    // Pass 2: factor-graph sibling propagation for kept classifier candidates.
+    if pass_pos.len() > 0u64 && (ctx.known_tracking_siblings > initial_siblings || ctx.active_stems.len() > 0u64) {
+        let promoted: Vec<u64> = []
+        for j in 0..pass_pos.len() {
+            let pk: str = pass_key[j]
+            let pv: str = pass_val[j]
+            let feat: Features = sh_features(ctx, pk, pv, pass_idx[j])
+            let recheck: Decision = sh_reclassify(ctx, pk, pv, move feat, opts.preset)
+            if recheck.label is .Tracking {
+                let pos: u64 = pass_pos[j]
+                promoted.push(pos)
+                removed.push(sh_removed_record(pk, pv, recheck.probability, recheck.entropy_bits, .Classifier, "${recheck.reason} + sibling tracking context", sh_infer_impact(ctx.host, sh_ascii_lower(pk))))
+            }
+        }
+        if promoted.len() > 0u64 {
+            let new_segs: Vec<QuerySeg> = []
+            let new_recs: Vec<ParamRecord> = []
+            for i in 0..kept_segs.len() {
+                let drop: bool = false
+                for p in promoted {
+                    if p == i {
+                        drop = true
+                    }
+                }
+                if drop {
+                    continue
+                }
+                if kept_segs.get_view(i) is .Some(ks) {
+                    new_segs.push(QuerySeg { raw: ks.raw.clone(), key: ks.key.clone(), value: ks.value.clone(), has_eq: ks.has_eq })
+                }
+                if kept_records.get_view(i) is .Some(kr) {
+                    new_recs.push(sh_kept_record(kr.key, kr.value_preview, kr.label, kr.confidence, kr.entropy_bits, kr.source, kr.reason, kr.impact))
+                }
+            }
+            kept_segs.clear()
+            for i in 0..new_segs.len() {
+                if new_segs.get_view(i) is .Some(ks) {
+                    kept_segs.push(QuerySeg { raw: ks.raw.clone(), key: ks.key.clone(), value: ks.value.clone(), has_eq: ks.has_eq })
+                }
+            }
+            kept_records.clear()
+            for i in 0..new_recs.len() {
+                if new_recs.get_view(i) is .Some(kr) {
+                    kept_records.push(sh_kept_record(kr.key, kr.value_preview, kr.label, kr.confidence, kr.entropy_bits, kr.source, kr.reason, kr.impact))
+                }
+            }
+        }
+    }
+
+    // Rebuild the query losslessly from kept raw segments.
+    let rebuilt_query: str = sh_join_segments_with(kept_segs, query_delim)
+    let dangling_query: bool = working.has_query && working.query.len() == 0u64
+    let query_changed: bool = kept_segs.len() != seg_count || rebuilt_query != working.query || dangling_query
+    if query_changed {
+        if kept_segs.len() == 0u64 {
+            working.has_query = false
+            working.query = ""
+        } else {
+            working.has_query = true
+            working.query = rebuilt_query
+        }
+    }
+
+    // Path + fragment sanitization.
+    let path_removed: Vec<ParamRecord> = sh_sanitize_path(mut working)
+    for r in path_removed {
+        removed.push(sh_copy_record(r))
+    }
+    let share_changed: bool = if opts.preset is .ShareReady {
+        if sh_canonical_share_path(working) is .Some(new_path) {
+            let old: str = working.path.clone()
+            working.path = new_path
+            removed.push(ParamRecord {
+                key: "share_path"
+                value_preview: sh_preview(old, 48u64)
+                location: "path"
+                label: .Tracking
+                confidence: 0.90
+                entropy_bits: 0.0
+                source: .Preset
+                reason: "canonical share-ready product path"
+                impact: .StandardTracker
+            })
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let frag_removed: Vec<ParamRecord> = sh_sanitize_fragment(mut working, opts.strip_text_fragments)
+    for r in frag_removed {
+        removed.push(sh_copy_record(r))
+    }
+
+    let path_or_frag_changed: bool = removed.len() > 0u64
+    let changed: bool = wm_count > 0u64 || wrapped || query_changed || path_or_frag_changed || share_changed || sh_is_empty_fragment(working)
+    let cleaned: str = if changed { sh_render_url(working) } else { trimmed.clone() }
+    let elapsed: u64 = std.perf.now_ns() - started
+    let bytes_saved: i64 = trimmed.len().to_i64() - cleaned.len().to_i64()
+
+    CleanOutcome {
+        original: trimmed.clone()
+        cleaned: cleaned.clone()
+        changed
+        removed
+        kept: kept_records
+        unwrapped_hops: hops
+        warnings
+        wrapped
+        signed: false
+        elapsed_ns: elapsed
+        bytes_saved
+        host: working.host.clone()
+        input_kind: "url"
+        valid: true
+    }
+}
+
+/// Cleans every eligible http(s) URL inside arbitrary text (clipboard, notes,
+/// markdown). Returns the text with only changed URLs replaced.
+pub fn sh_clean_text(text: str, opts: Options) -> TextOutcome {
+    let empty: Map<str, Verdict> = Map.new<str, Verdict>()
+    sh_clean_text_with_memory(text, opts, empty)
+}
+
+/// Text cleaning with an on-device learning memory map.
+pub fn sh_clean_text_with_memory(text: str, opts: Options, memory: view Map<str, Verdict>) -> TextOutcome {
+    let reports: Vec<CleanOutcome> = []
+    if sh_find_from(text, "://", 0u64) is .None {
+        return TextOutcome {
+            original: text.clone()
+            cleaned: text.clone()
+            changed: false
+            urls_found: 0u64
+            urls_cleaned: 0u64
+            total_params_removed: 0u64
+            reports
+        }
+    }
+    // Standalone URL (the common clipboard case): clean exactly one span.
+    if sh_extract_standalone_url(text) is .Some(span) {
+        let slice: str = text[span.start..span.end].clone()
+        let outcome: CleanOutcome = sh_clean_url_with_memory(slice, opts, memory)
+        let changed: bool = outcome.changed
+        let removed_n: u64 = outcome.removed.len()
+        let cleaned_url: str = outcome.cleaned.clone()
+        reports.push(outcome)
+        let spans: Vec<UrlSpan> = []
+        spans.push(span)
+        let reps: Vec<str> = []
+        reps.push(cleaned_url)
+        let cleaned_text: str = if changed { sh_replace_spans(text, spans, reps) } else { text.clone() }
+        return TextOutcome {
+            original: text.clone()
+            cleaned: cleaned_text
+            changed
+            urls_found: 1u64
+            urls_cleaned: if changed { 1u64 } else { 0u64 }
+            total_params_removed: if changed { removed_n } else { 0u64 }
+            reports
+        }
+    }
+    let spans: Vec<UrlSpan> = sh_scan_http_urls(text)
+    if spans.len() == 0u64 {
+        return TextOutcome {
+            original: text.clone()
+            cleaned: text.clone()
+            changed: false
+            urls_found: 0u64
+            urls_cleaned: 0u64
+            total_params_removed: 0u64
+            reports
+        }
+    }
+    let reps: Vec<str> = []
+    let urls_cleaned: u64 = 0u64
+    let total_removed: u64 = 0u64
+    for i in 0..spans.len() {
+        let sp: UrlSpan = spans[i]
+        let slice: str = text[sp.start..sp.end].clone()
+        let outcome: CleanOutcome = sh_clean_url_with_memory(slice, opts, memory)
+        if outcome.changed {
+            urls_cleaned += 1u64
+            total_removed += outcome.removed.len()
+            reps.push(outcome.cleaned.clone())
+        } else {
+            reps.push(slice.clone())
+        }
+        reports.push(outcome)
+    }
+    let changed: bool = urls_cleaned > 0u64
+    let cleaned_text: str = if changed { sh_replace_spans(text, spans, reps) } else { text.clone() }
+    TextOutcome {
+        original: text.clone()
+        cleaned: cleaned_text
+        changed
+        urls_found: spans.len()
+        urls_cleaned
+        total_params_removed: total_removed
+        reports
+    }
+}

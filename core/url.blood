@@ -1,0 +1,755 @@
+/// Lossless URL parsing and rebuilding for the Shuddhi purification engine.
+///
+/// The parser is deliberately tolerant: it never rejects a URL for cosmetic
+/// reasons, it keeps the original encoding of every query segment, and it
+/// exposes the decoded forms only for analysis. Rebuilding a cleaned URL is
+/// therefore byte-identical for every parameter that was kept.
+namespace shuddhi
+
+/// Parsed parts of an absolute URL. `scheme`, `host`, `userinfo`, `path`,
+/// `query` and `fragment` are owned strings so a `UrlParts` can outlive the
+/// input buffer.
+pub struct UrlParts {
+    pub scheme: str
+    pub userinfo: str
+    pub host: str
+    pub port: str
+    pub path: str
+    pub query: str
+    pub has_query: bool
+    pub fragment: str
+    pub has_fragment: bool
+}
+
+/// One raw query segment (`key=value` or a bare `key`), kept losslessly.
+pub struct QuerySeg {
+    pub raw: str
+    pub key: str
+    pub value: str
+    pub has_eq: bool
+}
+
+/// Lowercase ASCII copy of `s` without allocating when the input is pure ASCII.
+pub fn sh_ascii_lower(s: str) -> str {
+    let out: str = ""
+    out.reserve(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_scalar((b + 32u8).to_u32())
+        } else if b < 128u8 {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push_scalar(63u32)
+        }
+    }
+    out
+}
+
+/// True when `s` is ASCII and equal to `lit` ignoring case.
+pub fn sh_eq_ignore_case(s: str, lit: str) -> bool {
+    if s.len() != lit.len() {
+        return false
+    }
+    for i in 0..s.len() {
+        let a: u8 = s.byte(i)
+        let b: u8 = lit.byte(i)
+        let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let bl: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if al != bl {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `s` starts with `prefix` ignoring ASCII case.
+pub fn sh_starts_ignore_case(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        let a: u8 = s.byte(i)
+        let b: u8 = prefix.byte(i)
+        let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let bl: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if al != bl {
+            return false
+        }
+    }
+    true
+}
+
+/// Finds `needle` in `s` starting at `from`, or returns None.
+pub fn sh_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    let n: u64 = needle.len()
+    if n == 0u64 || from >= s.len() || s.len() - from < n {
+        return .None
+    }
+    let last: u64 = s.len() - n
+    let i: u64 = from
+    while i <= last {
+        if s.byte(i) == needle.byte(0u64) {
+            let ok: bool = true
+            let j: u64 = 1u64
+            while j < n {
+                if s.byte(i + j) != needle.byte(j) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the first occurrence of any byte in `set` at or after `from`.
+pub fn sh_find_any_byte(s: str, set: str, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        for j in 0..set.len() {
+            if set.byte(j) == b {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Hex value of an ASCII byte, or 255 when it is not a hex digit.
+pub fn sh_hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 97u8 + 10u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 65u8 + 10u8
+    } else {
+        255u8
+    }
+}
+
+/// Decodes `%XX` escapes (and optionally `+` as space). Invalid escapes are
+/// copied through untouched; the function never fails on untrusted input.
+pub fn sh_percent_decode(s: str, plus_is_space: bool) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.grow(s.len() + 4u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 37u8 && i + 2u64 < s.len() {
+            let hi: u8 = sh_hex_val(s.byte(i + 1u64))
+            let lo: u8 = sh_hex_val(s.byte(i + 2u64))
+            if hi != 255u8 && lo != 255u8 {
+                buf.push_byte(hi * 16u8 + lo)
+                i += 3u64
+                continue
+            }
+        }
+        if b == 43u8 && plus_is_space {
+            buf.push_byte(32u8)
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1u64
+    }
+    buf.into_str_lossy()
+}
+
+/// Decodes just the first UTF-8-safe escape layer, left intact when invalid.
+pub fn sh_percent_decode_safe(s: str) -> str {
+    sh_percent_decode(s, false)
+}
+
+/// Percent-encodes a query component (unreserved characters pass through).
+pub fn sh_percent_encode(s: str, plus_for_space: bool) -> str {
+    let out: str = ""
+    out.reserve(s.len() + 8u64)
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let unreserved: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if unreserved {
+            out.push_scalar(b.to_u32())
+        } else if b == 32u8 && plus_for_space {
+            out.push_scalar(43u32)
+        } else {
+            out.push_scalar(37u32)
+            let hi: u8 = b / 16u8
+            let lo: u8 = b % 16u8
+            out.push_scalar((if hi < 10u8 { hi + 48u8 } else { hi + 55u8 }).to_u32())
+            out.push_scalar((if lo < 10u8 { lo + 48u8 } else { lo + 55u8 }).to_u32())
+        }
+    }
+    out
+}
+
+/// Encodes unsafe bytes in a raw URL component the way the WHATWG URL parser
+/// re-serializes them: stray `%` becomes `%25`, and spaces, quotes, angle
+/// brackets, backticks and control bytes are percent-encoded. Existing valid
+/// `%XX` escapes and UTF-8 sequences are preserved.
+pub fn sh_normalize_raw(s: str) -> str {
+    let out: str = ""
+    out.reserve(s.len() + 8u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 37u8 {
+            if i + 2u64 < s.len() && sh_hex_val(s.byte(i + 1u64)) != 255u8 && sh_hex_val(s.byte(i + 2u64)) != 255u8 {
+                out.push(s[i..i + 3u64])
+                i += 3u64
+            } else {
+                out.push("%25")
+                i += 1u64
+            }
+        } else if b == 32u8 {
+            out.push("%20")
+            i += 1u64
+        } else if b == 34u8 {
+            out.push("%22")
+            i += 1u64
+        } else if b == 60u8 {
+            out.push("%3C")
+            i += 1u64
+        } else if b == 62u8 {
+            out.push("%3E")
+            i += 1u64
+        } else if b == 96u8 {
+            out.push("%60")
+            i += 1u64
+        } else if b < 32u8 || b == 127u8 {
+            out.push("%")
+            let hi: u8 = b / 16u8
+            let lo: u8 = b % 16u8
+            out.push_scalar((if hi < 10u8 { hi + 48u8 } else { hi + 55u8 }).to_u32())
+            out.push_scalar((if lo < 10u8 { lo + 48u8 } else { lo + 55u8 }).to_u32())
+            i += 1u64
+        } else if b >= 128u8 {
+            let d = std.text.decode_char(s, i)
+            out.push(s[i..i + d.len])
+            i += d.len
+        } else {
+            out.push_scalar(b.to_u32())
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn sh_punycode_adapt(delta_in: u64, numpoints: u64, first: bool) -> u64 {
+    let delta: u64 = if first { delta_in / 700u64 } else { delta_in / 2u64 }
+    let acc: u64 = delta + delta / numpoints
+    let kk: u64 = 0u64
+    while acc > 455u64 {
+        acc = acc / 35u64
+        kk += 36u64
+    }
+    kk + ((36u64 * acc) / (acc + 38u64))
+}
+
+fn sh_punycode_digit(d: u64) -> u32 {
+    if d < 26u64 {
+        (d + 97u64).to_u32()
+    } else {
+        (d - 26u64 + 48u64).to_u32()
+    }
+}
+
+/// RFC 3492 punycode encoding of one label (without the `xn--` prefix).
+pub fn sh_punycode_encode(label: str) -> str {
+    let cps: Vec<u32> = []
+    let at: u64 = 0u64
+    while at < label.len() {
+        let d = std.text.decode_char(label, at)
+        let cp: u32 = d.c
+        if cp >= 65u32 && cp <= 90u32 {
+            cps.push(cp + 32u32)
+        } else {
+            cps.push(cp)
+        }
+        at += d.len
+    }
+    let out: str = ""
+    let b: u64 = 0u64
+    for cp in cps {
+        if cp < 128u32 {
+            out.push_scalar(cp)
+            b += 1u64
+        }
+    }
+    if b > 0u64 {
+        out.push("-")
+    }
+    let n: u64 = 128u64
+    let delta: u64 = 0u64
+    let bias: u64 = 72u64
+    let h: u64 = b
+    while h < cps.len() {
+        let min_cp: u64 = 0x7FFF_FFF0u64
+        for cp in cps {
+            let v: u64 = cp.to_u64()
+            if v >= n && v < min_cp {
+                min_cp = v
+            }
+        }
+        delta += (min_cp - n) * (h + 1u64)
+        n = min_cp
+        for cp in cps {
+            let v: u64 = cp.to_u64()
+            if v < n {
+                delta += 1u64
+            }
+            if v == n {
+                loop (kk: u64 = 36u64, qq: u64 = delta) {
+                    let t: u64 = if kk <= bias { 1u64 } else if kk >= bias + 26u64 { 26u64 } else { kk - bias }
+                    if qq < t {
+                        out.push_scalar(sh_punycode_digit(qq))
+                        break
+                    }
+                    let digit: u64 = t + ((qq - t) % (36u64 - t))
+                    out.push_scalar(sh_punycode_digit(digit))
+                    continue(kk + 36u64, (qq - t) / (36u64 - t))
+                }
+                bias = sh_punycode_adapt(delta, h + 1u64, h == b)
+                delta = 0u64
+                h += 1u64
+            }
+        }
+        delta += 1u64
+        n += 1u64
+    }
+    out
+}
+
+fn sh_has_non_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Converts a hostname to ASCII: ASCII labels are lowercased, labels with
+/// non-ASCII codepoints are punycode-encoded (`xn--...`).
+pub fn sh_host_to_ascii(host: str) -> str {
+    if !sh_has_non_ascii(host) {
+        return sh_ascii_lower(host)
+    }
+    let labels: Vec<str> = host.split(".")
+    let out: str = ""
+    for i in 0..labels.len() {
+        if i > 0u64 {
+            out.push(".")
+        }
+        let label: str = labels[i]
+        if sh_has_non_ascii(label) {
+            out.push("xn--")
+            out.push(sh_punycode_encode(label))
+        } else {
+            out.push(sh_ascii_lower(label))
+        }
+    }
+    out
+}
+
+/// Parses an absolute http/https URL. Returns None when the input is not a
+/// web URL (missing scheme, unsupported scheme, or empty host).
+pub fn sh_parse_url(raw: str) -> Option<UrlParts> {
+    let s: str = raw.trim()
+    if s.len() == 0u64 {
+        return .None
+    }
+    let sep: Option<u64> = sh_find_from(s, "://", 0u64)
+    if sep is .None {
+        return .None
+    }
+    let sep_at: u64 = sep ?? 0u64
+    let scheme_raw: str = s[0u64..sep_at]
+    let scheme: str = sh_ascii_lower(scheme_raw)
+    if !(scheme == "http" || scheme == "https") {
+        return .None
+    }
+    let rest_start: u64 = sep_at + 3u64
+    let rest: str = s[rest_start..s.len()]
+
+    // Authority ends at the first `/`, `?` or `#`.
+    let auth_end: u64 = rest.len()
+    if sh_find_any_byte(rest, "/?#\\", 0u64) is .Some(i) {
+        auth_end = i
+    }
+    let authority: str = rest[0u64..auth_end]
+    if authority.len() == 0u64 {
+        return .None
+    }
+
+    // Tolerate pasted URLs where a path URL was glued after the host
+    // (`https://example.comhttps://other/` is a common copy artifact).
+    let authority_clean: str = authority
+    if sh_find_from(authority, "http://", 1u64) is .Some(k) {
+        authority_clean = authority[0u64..k]
+    } else if sh_find_from(authority, "https://", 1u64) is .Some(k) {
+        authority_clean = authority[0u64..k]
+    }
+
+    let userinfo: str = ""
+    let hostport: str = authority_clean
+    if sh_find_from(authority_clean, "@", 0u64) is .Some(at) {
+        userinfo = authority_clean[0u64..at].clone()
+        hostport = authority_clean[at + 1u64..authority_clean.len()]
+    }
+
+    let host: str = ""
+    let port: str = ""
+    if hostport.len() > 0u64 && hostport.byte(0u64) == 91u8 {
+        // IPv6 literal: [::1]:port
+        if sh_find_from(hostport, "]", 0u64) is .Some(rb) {
+            host = sh_ascii_lower(hostport[0u64..rb + 1u64])
+            if rb + 1u64 < hostport.len() && hostport.byte(rb + 1u64) == 58u8 {
+                port = hostport[rb + 2u64..hostport.len()].clone()
+            }
+        } else {
+            host = sh_host_to_ascii(hostport)
+        }
+    } else if sh_find_from(hostport, ":", 0u64) is .Some(colon) {
+        host = sh_host_to_ascii(hostport[0u64..colon])
+        port = hostport[colon + 1u64..hostport.len()].clone()
+    } else {
+        host = sh_host_to_ascii(hostport)
+    }
+
+    // Strip a trailing dot (`example.com.`) from the host for analysis.
+    if host.len() > 0u64 && host.byte(host.len() - 1u64) == 46u8 {
+        host = host[0u64..host.len() - 1u64].clone()
+    }
+    if host.len() == 0u64 {
+        return .None
+    }
+
+    let after_auth: str = rest[auth_end..rest.len()]
+    let path_end: u64 = after_auth.len()
+    if sh_find_any_byte(after_auth, "?#", 0u64) is .Some(i) {
+        path_end = i
+    }
+    let path: str = sh_normalize_raw(after_auth[0u64..path_end])
+
+    let tail: str = after_auth[path_end..after_auth.len()]
+    let has_query: bool = false
+    let has_fragment: bool = false
+    let query: str = ""
+    let fragment: str = ""
+
+    if tail.len() > 0u64 {
+        if tail.byte(0u64) == 63u8 {
+            has_query = true
+            let qpart: str = tail[1u64..tail.len()]
+            if sh_find_from(qpart, "#", 0u64) is .Some(h) {
+                query = qpart[0u64..h].clone()
+                has_fragment = true
+                fragment = sh_normalize_raw(qpart[h + 1u64..qpart.len()])
+            } else {
+                query = qpart.clone()
+            }
+        } else if tail.byte(0u64) == 35u8 {
+            has_fragment = true
+            fragment = sh_normalize_raw(tail[1u64..tail.len()])
+        }
+    }
+
+    .Some(UrlParts {
+        scheme
+        userinfo
+        host
+        port
+        path
+        query
+        has_query
+        has_fragment
+        fragment
+    })
+}
+
+/// Legacy CGI uses `;` as the query separator. Only treat it as such when
+/// there is no `&`, every non-empty part has `=`, and at least one key has
+/// tracking grammar — so `sep=a;b` values are never torn apart.
+pub fn sh_query_delim(query: str) -> str {
+    let has_amp: bool = sh_find_from(query, "&", 0u64) is .Some(_)
+    let has_semi: bool = sh_find_from(query, ";", 0u64) is .Some(_)
+    if has_amp || !has_semi {
+        return "&"
+    }
+    let parts: Vec<str> = query.split(";")
+    let any: bool = false
+    let all_eq: bool = true
+    let any_tracker: bool = false
+    for part in parts {
+        if part.len() == 0u64 {
+            continue
+        }
+        any = true
+        if sh_find_from(part, "=", 0u64) is .None {
+            all_eq = false
+            break
+        }
+        if sh_find_from(part, "=", 0u64) is .Some(eq) {
+            let morph: KeyMorph = sh_key_morph(part[0u64..eq])
+            if morph.has_strong_tracking_grammar {
+                any_tracker = true
+            }
+        }
+    }
+    if any && all_eq && any_tracker { ";" } else { "&" }
+}
+
+fn sh_push_seg(raw_in: str, mut out: Vec<QuerySeg>) {
+    let rawseg: str = sh_normalize_raw(raw_in)
+    let has_eq: bool = sh_find_from(rawseg, "=", 0u64) is .Some(_)
+    let k: str = if has_eq { rawseg[0u64..(sh_find_from(rawseg, "=", 0u64) ?? 0u64)].clone() } else { rawseg.clone() }
+    let v: str = if has_eq {
+        let eq: u64 = sh_find_from(rawseg, "=", 0u64) ?? 0u64
+        rawseg[eq + 1u64..rawseg.len()].clone()
+    } else {
+        "".clone()
+    }
+    out.push(QuerySeg {
+        raw: rawseg.clone()
+        key: sh_percent_decode(k, true)
+        value: sh_percent_decode(v, true)
+        has_eq
+    })
+}
+
+/// Splits a raw query string into lossless segments using the detected
+/// delimiter, recovers `&amp;` entity leaks and malformed double-`?` tails,
+/// and normalizes unsafe raw bytes.
+pub fn sh_parse_query(query: str) -> Vec<QuerySeg> {
+    let out: Vec<QuerySeg> = []
+    if query.len() == 0u64 {
+        return out
+    }
+    let delim: str = sh_query_delim(query)
+    let raw_parts: Vec<str> = query.split(delim)
+    for raw_in in raw_parts {
+        if raw_in.len() == 0u64 {
+            continue
+        }
+        // Recover HTML-entity leaked prefixes (`&amp;page=2` -> `page=2`).
+        let seg: str = if raw_in.starts_with("amp;") && raw_in.len() > 4u64 {
+            raw_in[4u64..raw_in.len()].clone()
+        } else {
+            raw_in.clone()
+        }
+        let lower_seg: str = sh_ascii_lower(seg)
+        let has_http_value: bool = sh_find_from(lower_seg, "=http", 0u64) is .Some(_)
+        let did_split_q: bool = false
+        if sh_find_from(seg, "?", 0u64) is .Some(_) && !has_http_value {
+            let q_parts: Vec<str> = seg.split("?")
+            let all_eq: bool = q_parts.len() > 1u64
+            let any_tracker: bool = false
+            for p in q_parts {
+                if p.len() == 0u64 || sh_find_from(p, "=", 0u64) is .None {
+                    all_eq = false
+                    break
+                }
+                if sh_find_from(p, "=", 0u64) is .Some(eq) {
+                    let morph: KeyMorph = sh_key_morph(p[0u64..eq])
+                    if morph.has_strong_tracking_grammar {
+                        any_tracker = true
+                    }
+                }
+            }
+            if all_eq && any_tracker {
+                did_split_q = true
+                for p in q_parts {
+                    if p.len() > 0u64 {
+                        sh_push_seg(p, mut out)
+                    }
+                }
+            }
+        }
+        if !did_split_q {
+            sh_push_seg(seg, mut out)
+        }
+    }
+    out
+}
+
+/// Rebuilds a URL from parts and an explicit list of raw query segments.
+pub fn sh_build_url(p: view UrlParts, segs: [QuerySeg]) -> str {
+    let out: str = "${p.scheme}://"
+    if p.userinfo.len() > 0u64 {
+        out.push(p.userinfo)
+        out.push("@")
+    }
+    out.push(p.host)
+    if p.port.len() > 0u64 {
+        out.push(":")
+        out.push(p.port)
+    }
+    if p.path.len() > 0u64 {
+        out.push(p.path)
+    }
+    if segs.len() > 0u64 {
+        out.push("?")
+        for i in 0..segs.len() {
+            if i > 0u64 {
+                out.push("&")
+            }
+            out.push(segs[i].raw)
+        }
+    }
+    if p.has_fragment && p.fragment.len() > 0u64 {
+        out.push("#")
+        out.push(p.fragment)
+    }
+    out
+}
+
+/// Rebuilds the URL string with a new query (raw, already joined) and fragment.
+pub fn sh_rebuild_url(p: view UrlParts, new_query: str, has_new_query: bool, new_fragment: str, has_new_fragment: bool) -> str {
+    let out: str = "${p.scheme}://"
+    if p.userinfo.len() > 0u64 {
+        out.push(p.userinfo)
+        out.push("@")
+    }
+    out.push(p.host)
+    if p.port.len() > 0u64 {
+        out.push(":")
+        out.push(p.port)
+    }
+    if p.path.len() > 0u64 {
+        out.push(p.path)
+    }
+    if has_new_query && new_query.len() > 0u64 {
+        out.push("?")
+        out.push(new_query)
+    }
+    if has_new_fragment && new_fragment.len() > 0u64 {
+        out.push("#")
+        out.push(new_fragment)
+    }
+    out
+}
+
+/// Rebuilds the URL with the current parts' query and fragment unchanged.
+pub fn sh_render_url(p: view UrlParts) -> str {
+    sh_rebuild_url(p, p.query, p.has_query, p.fragment, p.has_fragment)
+}
+
+/// Joins segment raws with the detected delimiter.
+pub fn sh_join_segments_with(segs: [QuerySeg], delim: str) -> str {
+    let out: str = ""
+    for i in 0..segs.len() {
+        if i > 0u64 {
+            out.push(delim)
+        }
+        out.push(segs[i].raw)
+    }
+    out
+}
+
+/// Joins segment raws with `&` for a rebuilt query string.
+pub fn sh_join_segments(segs: [QuerySeg]) -> str {
+    sh_join_segments_with(segs, "&")
+}
+
+/// Host without any subdomain (`a.b.example.co.uk` -> `a.b.example.co.uk` is
+/// kept whole; callers match with suffix helpers instead).
+pub fn sh_host_is_or_subdomain(host: str, domain: str) -> bool {
+    if sh_eq_ignore_case(host, domain) {
+        return true
+    }
+    if host.len() <= domain.len() {
+        return false
+    }
+    let suffix: str = "${domain}"
+    let _ = suffix
+    let cut: u64 = host.len() - domain.len()
+    if host.byte(cut - 1u64) != 46u8 {
+        return false
+    }
+    sh_eq_ignore_case(host[cut..host.len()], domain)
+}
+
+/// True when the host belongs to a brand (any two-label suffix matches), e.g.
+/// `amazon` matches `amazon.com`, `amazon.co.uk`, `smile.amazon.de`.
+pub fn sh_host_has_brand(host: str, brand: str) -> bool {
+    let h: str = host
+    let at: u64 = 0u64
+    while at < h.len() {
+        let next: Option<u64> = sh_find_from(h, ".", at)
+        let end: u64 = next ?? h.len()
+        let label: str = h[at..end]
+        if sh_eq_ignore_case(label, brand) {
+            return true
+        }
+        if next is .None {
+            break
+        }
+        at = end + 1u64
+    }
+    false
+}
+
+/// True when a host is an IP address literal.
+pub fn sh_host_is_ip(host: str) -> bool {
+    if host.len() == 0u64 {
+        return false
+    }
+    if host.byte(0u64) == 91u8 {
+        return true
+    }
+    let dots: u64 = 0u64
+    let all_digits: bool = true
+    for i in 0..host.len() {
+        let b: u8 = host.byte(i)
+        if b == 46u8 {
+            dots += 1u64
+        } else if b < 48u8 || b > 57u8 {
+            all_digits = false
+        }
+    }
+    all_digits && dots == 3u64
+}
+
+/// Decodes a value that may contain quoted-printable soft breaks (`=\r\n`)
+/// or `=3D` escapes commonly found in email redirect wrappers.
+pub fn sh_decode_qp(s: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.grow(s.len() + 4u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 61u8 {
+            if i + 2u64 < s.len() {
+                let hi: u8 = sh_hex_val(s.byte(i + 1u64))
+                let lo: u8 = sh_hex_val(s.byte(i + 2u64))
+                if hi != 255u8 && lo != 255u8 {
+                    buf.push_byte(hi * 16u8 + lo)
+                    i += 3u64
+                    continue
+                }
+            }
+            if i + 1u64 < s.len() && s.byte(i + 1u64) == 10u8 {
+                i += 2u64
+                continue
+            }
+            if i + 2u64 < s.len() && s.byte(i + 1u64) == 13u8 && s.byte(i + 2u64) == 10u8 {
+                i += 3u64
+                continue
+            }
+        }
+        buf.push_byte(b)
+        i += 1u64
+    }
+    buf.into_str_lossy()
+}

@@ -1,0 +1,76 @@
+namespace shuddhi
+
+test "url parse basic" {
+    let .Some(u) = sh_parse_url("https://Example.COM:8443/a/b?x=1&y=2#frag") else { assert false; return }
+    assert u.scheme == "https"
+    assert u.host == "example.com"
+    assert u.port == "8443"
+    assert u.path == "/a/b"
+    assert u.query == "x=1&y=2"
+    assert u.has_query
+    assert u.fragment == "frag"
+    assert u.has_fragment
+}
+
+test "url parse userinfo" {
+    let .Some(u) = sh_parse_url("https://user:pass@evil.example/path?utm_source=x") else { assert false; return }
+    assert u.userinfo == "user:pass"
+    assert u.host == "evil.example"
+    assert u.path == "/path"
+    assert u.query == "utm_source=x"
+}
+
+test "url parse rejects non-http and relative" {
+    assert sh_parse_url("ftp://example.com/a") is .None
+    assert sh_parse_url("/just/a/path?utm_source=x") is .None
+    assert sh_parse_url("") is .None
+    assert sh_parse_url("mailto:a@b.com") is .None
+}
+
+test "query parse is lossless" {
+    let segs = sh_parse_query("utm_source=news%20letter&si=AbC-123&flag&q=a+b")
+    assert segs.len() == 4u64
+    assert segs[0].key == "utm_source"
+    assert segs[0].value == "news letter"
+    assert segs[1].key == "si"
+    assert segs[1].value == "AbC-123"
+    assert !segs[2].has_eq
+    assert segs[3].value == "a b"
+    assert segs[0].raw == "utm_source=news%20letter"
+    assert sh_join_segments(segs) == "utm_source=news%20letter&si=AbC-123&flag&q=a+b"
+}
+
+test "percent decode and encode roundtrip" {
+    assert sh_percent_decode("a%20b%2Fc", false) == "a b/c"
+    assert sh_percent_decode("a+b", true) == "a b"
+    assert sh_percent_decode("100%zz", false) == "100%zz"
+    assert sh_percent_decode("%E2%9C%93", false) == "✓"
+    assert sh_percent_encode("a b/c?d", false) == "a%20b%2Fc%3Fd"
+    assert sh_percent_encode("a b", true) == "a+b"
+}
+
+test "rebuild url keeps kept segments" {
+    let .Some(u) = sh_parse_url("https://example.com/p?utm_source=x&id=7&fbclid=y#top") else { assert false; return }
+    let segs = sh_parse_query(u.query)
+    let kept: Vec<QuerySeg> = []
+    for s in segs {
+        if s.key == "id" { kept.push(s.clone()) }
+    }
+    let out = sh_build_url(u, kept)
+    assert out == "https://example.com/p?id=7#top"
+}
+
+test "host helpers" {
+    assert sh_host_is_or_subdomain("www.youtube.com", "youtube.com")
+    assert !sh_host_is_or_subdomain("notyoutube.com", "youtube.com")
+    assert sh_host_is_or_subdomain("example.co.uk", "example.co.uk")
+    assert sh_host_has_brand("smile.amazon.co.in", "amazon")
+    assert !sh_host_has_brand("amazonian.com", "amazon")
+    assert sh_host_is_ip("192.168.1.1")
+    assert !sh_host_is_ip("example.com")
+}
+
+test "quoted printable decode" {
+    assert sh_decode_qp("https://example.com/?a=3Db&utm_source=3Dx") == "https://example.com/?a=b&utm_source=x"
+    assert sh_decode_qp("line=\r\nbreak") == "linebreak"
+}

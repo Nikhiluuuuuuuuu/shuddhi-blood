@@ -1,0 +1,785 @@
+/// Layer 2: structural redirect, AMP, email-bounce and encoded-URL unwrapping.
+///
+/// Safety invariants:
+/// - Never unwraps authentication / OAuth / logout / opt-out flows.
+/// - Never unwraps archive, translation or diagnostic tool hosts.
+/// - Requires a structural redirect endpoint, a known bounce host, or an
+///   unambiguous encoded URL carrier.
+namespace shuddhi
+
+/// One unwrap step: the target URL and a human-readable reason.
+pub struct UnwrapTarget {
+    pub target: str
+    pub via: str
+}
+
+/// Result of the multi-hop unwrap loop.
+pub struct UnwrapResult {
+    pub url: str
+    pub hops: Vec<str>
+    pub changed: bool
+}
+
+const SH_CARRIER_KEYS: [str; 30] = [
+    "url", "u", "q", "a", "adurl", "uddg", "ued", "murl", "dest", "destination",
+    "target", "target_url", "redir", "redirect", "redirect_url", "to", "out", "link",
+    "href", "goto", "r", "next", "continue", "url_to", "upn", "payload", "data", "encoded",
+    "uri", "z",
+]
+
+const SH_REDIRECT_HOSTS: [str; 58] = [
+    "l.facebook.com", "lm.facebook.com", "l.instagram.com", "l.messenger.com", "l.threads.net",
+    "l.threads.com", "slack-redir.net", "disq.us", "getpocket.com", "redirectingat.com",
+    "go.redirectingat.com", "awin1.com", "www.awin1.com", "click.linksynergy.com",
+    "linksynergy.com", "anrdoezrs.net", "www.anrdoezrs.net", "dpbolvw.net", "www.dpbolvw.net",
+    "jdoqocy.com", "www.jdoqocy.com", "kqzyfj.com", "www.kqzyfj.com", "tkqlhce.com",
+    "www.tkqlhce.com", "emjcd.com", "www.emjcd.com", "ftjcfx.com", "www.ftjcfx.com",
+    "tqlkg.com", "www.tqlkg.com", "yceml.net", "www.yceml.net", "vk.com", "steamcommunity.com",
+    "duckduckgo.com", "html.duckduckgo.com", "www.googleadservices.com", "googleadservices.com",
+    "t.umblr.com", "href.li", "exit.sc", "gate.sc", "out.reddit.com", "l.reddit.com",
+    "click.redditmail.com", "safelinks.protection.outlook.com", "urldefense.proofpoint.com",
+    "urldefense.com", "protect.checkpoint.com", "click.icptrack.com", "app.icptrack.com",
+    "trk.klclick.com", "klclick.com", "mandrillapp.com", "click.redditmail.com",
+    "email.mg.com", "trackingdesk.com",
+]
+
+const SH_PROTECTED_HOSTS: [str; 13] = [
+    "web.archive.org", "archive.is", "archive.ph", "archive.today", "archive.md",
+    "webcache.googleusercontent.com", "validator.w3.org", "pagespeed.web.dev",
+    "developers.google.com", "virustotal.com", "urlscan.io", "gtmetrix.com", "ssllabs.com",
+]
+
+const SH_REDIRECT_PATH_TOKENS: [str; 22] = [
+    "l.php", "/r/", "/cl0/", "/l0/", "redir", "redirect", "/out", "/go", "away", "away.php",
+    "cread.php", "/click", "/track", "bounce", "safelink", "jump", "/exit", "/link", "linkprotect",
+    "linkfilter", "/ck/", "/url",
+]
+
+const SH_PATH_TOOL_MARKERS: [str; 20] = [
+    "/check", "/validate", "/validator", "/lint", "/render", "/screenshot", "/preview", "/proxy",
+    "/fetch", "/measure", "/analyze", "/sharer", "/intent/", "/webhook", "/callback", "/oauth",
+    "/translate", "/unsubscribe", "/opt-out", "/optout",
+]
+
+fn sh_is_protected_tool_host(host: str) -> bool {
+    for i in 0..SH_PROTECTED_HOSTS.len() {
+        if host == SH_PROTECTED_HOSTS[i] {
+            return true
+        }
+    }
+    false
+}
+
+fn sh_host_in_redirect_list(host: str) -> bool {
+    for i in 0..SH_REDIRECT_HOSTS.len() {
+        if host == SH_REDIRECT_HOSTS[i] {
+            return true
+        }
+    }
+    if host.ends_with(".slack-redir.net") || host.ends_with(".awin1.com") || host.ends_with(".redirectingat.com")
+        || host.ends_with(".googleadservices.com") || host.ends_with(".linksynergy.com")
+        || host.ends_with(".anrdoezrs.net") || host.ends_with(".dpbolvw.net") || host.ends_with(".jdoqocy.com")
+        || host.ends_with(".kqzyfj.com") || host.ends_with(".tkqlhce.com") || host.ends_with(".tqlkg.com")
+        || host.ends_with(".yceml.net") || host.ends_with(".icptrack.com") {
+        return true
+    }
+    // Constant Contact / Klaviyo / Mailchimp style click trackers.
+    if sh_find_from(host, "rs6.net", 0u64) is .Some(_) || sh_find_from(host, "list-manage", 0u64) is .Some(_) || sh_find_from(host, "mailchi.mp", 0u64) is .Some(_) {
+        return true
+    }
+    false
+}
+
+/// Email service provider (ESP) and CNAME click-tracking bounce hosts.
+pub fn sh_host_is_esp_bounce(host: str) -> bool {
+    let brands: [str; 18] = [
+        "sendgrid", "hubspot", "mailchimp", "mandrill", "klclick", "proofpoint", "urldefense",
+        "safelinks", "mailgun", "sparkpost", "customer.io", "exacttarget", "marketo", "createsend",
+        "cmail", "rs6.net", "icptrack", "awstrack",
+    ]
+    for i in 0..brands.len() {
+        if sh_find_from(host, brands[i], 0u64) is .Some(_) {
+            return true
+        }
+    }
+    let prefixes: [str; 14] = [
+        "trk.", "links.", "click.", "track.", "tracking.", "mkt.", "bounce.", "email.", "link.",
+        "url.", "mailer.", "news.", "em.", "go.",
+    ]
+    for i in 0..prefixes.len() {
+        if host.starts_with(prefixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a path token suggests a redirect endpoint.
+fn sh_path_has_redirect_token(path_lower: str) -> bool {
+    for i in 0..SH_PATH_TOOL_MARKERS.len() {
+        if path_lower.contains(SH_PATH_TOOL_MARKERS[i]) {
+            return false
+        }
+    }
+    for i in 0..SH_REDIRECT_PATH_TOKENS.len() {
+        if path_lower.contains(SH_REDIRECT_PATH_TOKENS[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the URL structurally looks like a redirect endpoint.
+pub fn sh_is_structural_redirector(host: str, path_lower: str) -> bool {
+    if sh_host_in_redirect_list(host) || sh_host_is_esp_bounce(host) {
+        return true
+    }
+    if sh_host_has_brand(host, "google") && (path_lower == "/url" || path_lower.starts_with("/url")) {
+        return true
+    }
+    if sh_host_is_or_subdomain(host, "bing.com") && path_lower.starts_with("/ck/") {
+        return true
+    }
+    sh_path_has_redirect_token(path_lower)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding helpers
+// ---------------------------------------------------------------------------
+
+fn sh_html_unescape(s: str) -> str {
+    let out: str = s.clone()
+    if sh_find_from(out, "&amp;", 0u64) is .Some(_) {
+        out = out.replace("&amp;", "&")
+    }
+    if sh_find_from(out, "&#38;", 0u64) is .Some(_) {
+        out = out.replace("&#38;", "&")
+    }
+    if sh_find_from(out, "&#x26;", 0u64) is .Some(_) {
+        out = out.replace("&#x26;", "&")
+    }
+    if sh_find_from(out, "&quot;", 0u64) is .Some(_) {
+        out = out.replace("&quot;", "\"")
+    }
+    if sh_find_from(out, "&#x2F;", 0u64) is .Some(_) {
+        out = out.replace("&#x2F;", "/")
+    }
+    out
+}
+
+fn sh_is_all_hex(s: str) -> bool {
+    if s.len() == 0u64 || s.len() % 2u64 != 0u64 {
+        return false
+    }
+    for i in 0..s.len() {
+        if sh_hex_val(s.byte(i)) == 255u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn sh_hex_decode(s: str) -> Option<str> {
+    if !sh_is_all_hex(s) {
+        return .None
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.grow(s.len() / 2u64 + 1u64)
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() {
+        let hi: u8 = sh_hex_val(s.byte(i))
+        let lo: u8 = sh_hex_val(s.byte(i + 1u64))
+        buf.push_byte(hi * 16u8 + lo)
+        i += 2u64
+    }
+    .Some(buf.into_str_lossy())
+}
+
+fn sh_b64_decode_any(s: str) -> Option<str> {
+    if s.len() < 4u64 {
+        return .None
+    }
+    let url_safe: bool = sh_find_from(s, "-", 0u64) is .Some(_) || sh_find_from(s, "_", 0u64) is .Some(_)
+    if url_safe {
+        let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(s), std.enc.Base64.Url, std.enc.Base64Mode.Lenient) catch { std.Malformed { .. } => return .None }
+        return .Some(std.text.from_utf8_lossy(bytes))
+    }
+    let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(s), std.enc.Base64.Standard, std.enc.Base64Mode.Lenient) catch { std.Malformed { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Extracts the first http(s) URL inside a decoded payload. Stops at quotes,
+/// angle brackets, whitespace or JSON punctuation.
+pub fn sh_extract_url_in_text(s: str) -> Option<str> {
+    let normalized: str = s.clone()
+    if sh_find_from(normalized, "\\/", 0u64) is .Some(_) {
+        normalized = normalized.replace("\\/", "/")
+    }
+    let https_at: Option<u64> = sh_find_ci(normalized, "https://")
+    let http_at: Option<u64> = sh_find_ci(normalized, "http://")
+    let start: u64 = if https_at is .Some(a) {
+        a
+    } else if http_at is .Some(b) {
+        b
+    } else {
+        return .None
+    }
+    let end: u64 = start
+    while end < normalized.len() {
+        let b: u8 = normalized.byte(end)
+        if b <= 32u8 || b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 92u8 || b == 125u8 || b == 93u8 || b == 44u8 {
+            break
+        }
+        end += 1u64
+    }
+    if end <= start + 8u64 {
+        return .None
+    }
+    let cand: str = normalized[start..end].clone()
+    let trimmed: str = sh_trim_url_punct(cand)
+    if sh_parse_url(trimmed) is .Some(_) {
+        return .Some(trimmed.clone())
+    }
+    .None
+}
+
+fn sh_trim_url_punct(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 {
+        let b: u8 = s.byte(end - 1u64)
+        if b == 46u8 || b == 44u8 || b == 59u8 || b == 58u8 {
+            end -= 1u64
+            continue
+        }
+        break
+    }
+    if end < s.len() { s[0u64..end].clone() } else { s.clone() }
+}
+
+/// Case-insensitive substring search (ASCII) returning the byte offset.
+pub fn sh_find_ci(haystack: str, needle_lower: str) -> Option<u64> {
+    let n: u64 = needle_lower.len()
+    if n == 0u64 || haystack.len() < n {
+        return .None
+    }
+    let last: u64 = haystack.len() - n
+    let i: u64 = 0u64
+    while i <= last {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < n {
+            let a: u8 = haystack.byte(i + j)
+            let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            if al != needle_lower.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Accepts a candidate string as an http(s) URL, resolving protocol-relative
+/// `//host/...` targets with https.
+pub fn sh_accept_http_url(cand: str) -> Option<str> {
+    let s: str = cand.trim().clone()
+    if s.starts_with("//") {
+        s = "https:${s}"
+    }
+    let t: str = sh_trim_url_punct(s)
+    if !(sh_starts_ignore_case(t, "http://") || sh_starts_ignore_case(t, "https://")) {
+        return .None
+    }
+    if sh_parse_url(t) is .Some(_) {
+        return .Some(t)
+    }
+    .None
+}
+
+/// Decodes a candidate carrier value into a valid http(s) URL string.
+/// Handles percent-encoding layers, quoted-printable, HTML entities, base64
+/// (standard/url-safe, with or without the Bing `a1` prefix), hex, and JWTs
+/// whose payload embeds a target URL.
+pub fn sh_decode_candidate(raw: str) -> Option<str> {
+    let s: str = sh_html_unescape(raw.trim())
+    if s.len() == 0u64 {
+        return .None
+    }
+    if sh_accept_http_url(s) is .Some(u) {
+        return .Some(u)
+    }
+    // Bing click wrapper: `u=a1<base64url>`.
+    if s.len() > 10u64 && (s.byte(0u64) == 97u8 || s.byte(0u64) == 65u8) && s.byte(1u64) == 49u8 {
+        let rest: str = s[2u64..s.len()]
+        if sh_b64_decode_any(rest) is .Some(decoded) {
+            if sh_extract_url_in_text(decoded) is .Some(u) {
+                return .Some(u)
+            }
+        }
+    }
+    // Quoted-printable only when the input actually carries QP markers, so
+    // plain URLs containing `=40` are never mangled into `@`.
+    let has_qp: bool = sh_find_ci(s, "=3d") is .Some(_) || sh_find_from(s, "=\r", 0u64) is .Some(_) || sh_find_from(s, "=\n", 0u64) is .Some(_)
+    if has_qp {
+        s = sh_html_unescape(sh_decode_qp(s).trim())
+        if sh_accept_http_url(s) is .Some(u) {
+            return .Some(u)
+        }
+    }
+    // Up to four layers of percent decoding (+ HTML entity unescaping).
+    let round: u64 = 0u64
+    while round < 4u64 {
+        let before: str = s.clone()
+        let pd: str = sh_percent_decode(s, false)
+        s = sh_html_unescape(pd.trim())
+        if sh_accept_http_url(s) is .Some(u) {
+            return .Some(u)
+        }
+        if s == before {
+            break
+        }
+        round += 1u64
+    }
+    // Tiny envelopes like `url=https://...` or `v1|https://...`.
+    if sh_extract_url_in_text(s) is .Some(u) {
+        let at: Option<u64> = sh_find_ci(s, "http")
+        let pos: u64 = at ?? 0u64
+        if pos <= 16u64 {
+            return .Some(u)
+        }
+    }
+    // JWT with an embedded target URL in its payload.
+    let jwt_parts: Vec<str> = s.split(".")
+    if jwt_parts.len() == 3u64 && s.len() >= 20u64 {
+        if sh_b64_decode_any(jwt_parts[1]) is .Some(payload) {
+            if sh_extract_url_in_text(payload) is .Some(u) {
+                return .Some(u)
+            }
+        }
+    }
+    // Plain base64 / hex encoded URL.
+    if sh_b64_decode_any(s) is .Some(decoded) {
+        if sh_extract_url_in_text(decoded) is .Some(u) {
+            return .Some(u)
+        }
+    }
+    if sh_is_all_hex(s) {
+        if sh_hex_decode(s) is .Some(decoded) {
+            if sh_extract_url_in_text(decoded) is .Some(u) {
+                return .Some(u)
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// One unwrap step
+// ---------------------------------------------------------------------------
+
+fn sh_amp_strip_trailing_amp(rest: str) -> str {
+    let r: str = rest.clone()
+    if r.ends_with("/amp/") {
+        let head: str = r[0u64..r.len() - 4u64].clone()
+        return head
+    }
+    if r.ends_with("/amp") {
+        return r[0u64..r.len() - 4u64].clone()
+    }
+    r
+}
+
+fn sh_amp_target(host: str, path: str) -> Option<str> {
+    let p: str = path
+    let marker_amp_s: Option<u64> = sh_find_from(p, "/amp/s/", 0u64)
+    if marker_amp_s is .Some(i) {
+        let rest: str = p[i + 7u64..p.len()].clone()
+        if rest.len() > 0u64 {
+            return .Some("https://${sh_amp_strip_trailing_amp(rest)}")
+        }
+    }
+    if sh_host_is_or_subdomain(host, "ampproject.org") || sh_host_is_or_subdomain(host, "google.com") {
+        let marker_c_s: Option<u64> = sh_find_from(p, "/c/s/", 0u64)
+        if marker_c_s is .Some(i) {
+            let rest: str = p[i + 5u64..p.len()].clone()
+            if rest.len() > 0u64 {
+                return .Some("https://${sh_amp_strip_trailing_amp(rest)}")
+            }
+        }
+        let marker_c: Option<u64> = sh_find_from(p, "/c/", 0u64)
+        if marker_c is .Some(i) {
+            let rest: str = p[i + 3u64..p.len()].clone()
+            if rest.len() > 0u64 && sh_find_from(rest, ".", 0u64) is .Some(_) {
+                return .Some("http://${sh_amp_strip_trailing_amp(rest)}")
+            }
+        }
+    }
+    .None
+}
+
+fn sh_yahoo_ru_target(path: str) -> Option<str> {
+    let p: str = path
+    let at: Option<u64> = {
+        let up: Option<u64> = sh_find_from(p, "/RU=", 0u64)
+        if up is .Some(_) { up } else { sh_find_from(p, "/ru=", 0u64) }
+    }
+    if at is .Some(i) {
+        let rest: str = p[i + 4u64..p.len()]
+        let end: u64 = rest.len()
+        if sh_find_from(rest, "/RK=", 0u64) is .Some(k) {
+            end = k
+        } else if sh_find_from(rest, "/RS=", 0u64) is .Some(k) {
+            end = k
+        }
+        let raw_target: str = rest[0u64..end]
+        if sh_decode_candidate(raw_target) is .Some(u) {
+            return .Some(u)
+        }
+    }
+    .None
+}
+
+fn sh_path_embedded_target(path: str) -> Option<str> {
+    let p: str = path
+    if sh_startswith_http(p) {
+        let trimmed: str = sh_trim_url_punct(p)
+        if sh_parse_url(trimmed) is .Some(_) {
+            return .Some(trimmed.clone())
+        }
+    }
+    let hp: Option<u64> = sh_find_ci(p, "https://")
+    let hi: Option<u64> = sh_find_ci(p, "http://")
+    let at: Option<u64> = if hp is .Some(_) { hp } else { hi }
+    if at is .Some(i) {
+        let rest: str = p[i..p.len()].clone()
+        // Stop before a trailing Yahoo-style segment.
+        let end: u64 = rest.len()
+        if sh_find_from(rest, "/RK=", 0u64) is .Some(k) {
+            end = k
+        }
+        let cand: str = sh_trim_url_punct(rest[0u64..end].clone())
+        if sh_parse_url(cand) is .Some(_) {
+            return .Some(cand.clone())
+        }
+    }
+    // Percent-encoded URL inside the path.
+    let decoded: str = sh_percent_decode(p, false)
+    if decoded != p {
+        if sh_find_ci(decoded, "https://") is .Some(a) {
+            let rest: str = decoded[a..decoded.len()].clone()
+            let cand: str = sh_trim_url_punct(rest)
+            if sh_parse_url(cand) is .Some(_) {
+                return .Some(cand.clone())
+            }
+        }
+    }
+    // Base64 payload marker inside path (`aHR0` = "http").
+    if sh_find_from(p, "aHR0", 0u64) is .Some(a) {
+        let rest: str = p[a..p.len()]
+        // Take the base64 run.
+        let end: u64 = 0u64
+        while end < rest.len() {
+            let b: u8 = rest.byte(end)
+            let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 || b == 61u8
+            if !ok {
+                break
+            }
+            end += 1u64
+        }
+        if end >= 8u64 {
+            let b64: str = rest[0u64..end]
+            if sh_b64_decode_any(b64) is .Some(decoded_url) {
+                if sh_extract_url_in_text(decoded_url) is .Some(u) {
+                    return .Some(u)
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn sh_startswith_http(s: str) -> bool {
+    sh_starts_ignore_case(s, "http://") || sh_starts_ignore_case(s, "https://")
+}
+
+fn sh_proofpoint_run_len(cp: u32) -> Option<u64> {
+    if cp >= 65u32 && cp <= 90u32 {
+        return .Some((cp - 65u32).to_u64() + 2u64)
+    }
+    if cp >= 97u32 && cp <= 122u32 {
+        return .Some((cp - 97u32).to_u64() + 26u64 + 2u64)
+    }
+    if cp >= 48u32 && cp <= 57u32 {
+        return .Some((cp - 48u32).to_u64() + 52u64 + 2u64)
+    }
+    if cp == 45u32 || cp == 43u32 {
+        return .Some(62u64 + 2u64)
+    }
+    if cp == 95u32 || cp == 47u32 {
+        return .Some(63u64 + 2u64)
+    }
+    .None
+}
+
+/// Proofpoint v2: `_` means `/` and `-XX` is a hex escape.
+fn sh_proofpoint_v2_decode(raw: str) -> Option<str> {
+    let slash_restored: str = raw.replace("_", "/")
+    let out: str = ""
+    out.reserve(slash_restored.len())
+    let i: u64 = 0u64
+    while i < slash_restored.len() {
+        let b: u8 = slash_restored.byte(i)
+        if b == 45u8 && i + 2u64 < slash_restored.len() && sh_hex_val(slash_restored.byte(i + 1u64)) != 255u8 && sh_hex_val(slash_restored.byte(i + 2u64)) != 255u8 {
+            out.push("%")
+            out.push_scalar(slash_restored.byte(i + 1u64).to_u32())
+            out.push_scalar(slash_restored.byte(i + 2u64).to_u32())
+            i += 3u64
+        } else if b >= 128u8 {
+            let d = std.text.decode_char(slash_restored, i)
+            out.push(slash_restored[i..i + d.len])
+            i += d.len
+        } else {
+            out.push_scalar(b.to_u32())
+            i += 1u64
+        }
+    }
+    let decoded: str = sh_percent_decode(out, false)
+    let unescaped: str = sh_html_unescape(decoded.trim())
+    sh_accept_http_url(unescaped)
+}
+
+/// Proofpoint v3: `/v3/__<encoded>__;<subs-base64>!!<proof>` where `*` consumes
+/// substitution characters and `**<run>` repeats the next run-length characters.
+fn sh_proofpoint_v3_target(full: str, host: str) -> Option<str> {
+    let start_at: Option<u64> = sh_find_from(full, "/v3/__", 0u64)
+    if start_at is .None {
+        return .None
+    }
+    let rest: str = full[(start_at ?? 0u64) + 6u64..full.len()].clone()
+    let end_at: Option<u64> = sh_find_from(rest, "__;", 0u64)
+    if end_at is .None {
+        return .None
+    }
+    let end: u64 = end_at ?? 0u64
+    let encoded: str = rest[0u64..end].clone()
+    let after: str = rest[end + 3u64..rest.len()].clone()
+    let bang_at: Option<u64> = sh_find_from(after, "!!", 0u64)
+    let subs_b64: str = if bang_at is .Some(b) { after[0u64..b].clone() } else { after.clone() }
+
+    let reconstructed: str = encoded.clone()
+    if subs_b64.len() > 0u64 {
+        let subs: str = sh_b64_decode_any(subs_b64) ?? "".clone()
+        let subs_cps: Vec<u32> = []
+        let sa: u64 = 0u64
+        while sa < subs.len() {
+            let d = std.text.decode_char(subs, sa)
+            let cp: u32 = d.c
+            subs_cps.push(cp)
+            sa += d.len
+        }
+        let src_cps: Vec<u32> = []
+        let ia: u64 = 0u64
+        while ia < encoded.len() {
+            let d = std.text.decode_char(encoded, ia)
+            let cp: u32 = d.c
+            src_cps.push(cp)
+            ia += d.len
+        }
+        let out: str = ""
+        let sub_idx: u64 = 0u64
+        let i: u64 = 0u64
+        while i < src_cps.len() {
+            if src_cps[i] == 42u32 {
+                if i + 2u64 < src_cps.len() && src_cps[i + 1u64] == 42u32 {
+                    if sh_proofpoint_run_len(src_cps[i + 2u64]) is .Some(run_len) {
+                        let k: u64 = 0u64
+                        while k < run_len && sub_idx < subs_cps.len() {
+                            out.push_scalar(subs_cps[sub_idx])
+                            sub_idx += 1u64
+                            k += 1u64
+                        }
+                        i += 3u64
+                        continue
+                    }
+                }
+                if sub_idx < subs_cps.len() {
+                    out.push_scalar(subs_cps[sub_idx])
+                    sub_idx += 1u64
+                }
+                i += 1u64
+            } else {
+                out.push_scalar(src_cps[i])
+                i += 1u64
+            }
+        }
+        reconstructed = out
+    }
+    let target: Option<str> = sh_decode_candidate(reconstructed)
+    if target is .Some(t) {
+        if sh_parse_url(t) is .Some(tp) {
+            if tp.host != host {
+                return .Some(t)
+            }
+        }
+    }
+    .None
+}
+
+/// Disqus appends a `:<hex>` link hash to the destination URL.
+fn sh_strip_disqus_hash(t: str) -> str {
+    let cut: u64 = t.len()
+    while cut > 0u64 && sh_hex_val(t.byte(cut - 1u64)) != 255u8 {
+        cut -= 1u64
+    }
+    if cut < t.len() && cut > 0u64 && t.byte(cut - 1u64) == 58u8 && t.len() - cut >= 6u64 {
+        return t[0u64..cut - 1u64].clone()
+    }
+    t.clone()
+}
+
+/// Attempts one structural unwrap step. Returns the target URL and via label.
+pub fn sh_unwrap_once(p: view UrlParts) -> Option<UnwrapTarget> {
+    let host: str = p.host
+    if sh_is_protected_tool_host(host) {
+        return .None
+    }
+    let path_lower: str = sh_ascii_lower(p.path)
+    let segs: Vec<QuerySeg> = sh_parse_query(p.query)
+    if sh_auth_context(path_lower, segs) {
+        return .None
+    }
+    let current: str = sh_render_url(p)
+
+    // AMP proxies.
+    if sh_amp_target(host, p.path) is .Some(t) {
+        if t != current && sh_parse_url(t) is .Some(_) {
+            return .Some(UnwrapTarget { target: t, via: "amp -> ${host}" })
+        }
+    }
+    // Yahoo `/RU=` path redirector.
+    if sh_find_from(path_lower, "/ru=", 0u64) is .Some(_) && (sh_find_from(host, "search.yahoo.", 0u64) is .Some(_) || sh_find_from(path_lower, "/ru=http", 0u64) is .Some(_)) {
+        if sh_yahoo_ru_target(p.path) is .Some(t) {
+            if t != current && sh_parse_url(t) is .Some(_) {
+                return .Some(UnwrapTarget { target: t, via: "ru -> ${host}" })
+            }
+        }
+    }
+    // Proofpoint v3: scan the full serialized URL because the embedded target
+    // may itself contain `?` and `&` before the closing `__;`.
+    if sh_find_from(path_lower, "/v3/__", 0u64) is .Some(_) {
+        let full: str = sh_render_url(p)
+        if sh_proofpoint_v3_target(full, host) is .Some(t) {
+            if t != current && sh_parse_url(t) is .Some(_) {
+                return .Some(UnwrapTarget { target: t, via: "proofpoint-v3 -> ${host}" })
+            }
+        }
+    }
+    // Proofpoint v2 (`/v2/url?u=...`).
+    if sh_find_from(host, "urldefense", 0u64) is .Some(_) && sh_find_from(path_lower, "/v2/", 0u64) is .Some(_) {
+        for seg in segs {
+            if sh_eq_ignore_case(seg.key, "u") {
+                if sh_proofpoint_v2_decode(seg.value) is .Some(t) {
+                    if t != current && sh_parse_url(t) is .Some(_) {
+                        return .Some(UnwrapTarget { target: t, via: "proofpoint-v2 -> ${host}" })
+                    }
+                }
+            }
+        }
+    }
+
+    let structural: bool = sh_is_structural_redirector(host, path_lower)
+    // Path-embedded target URLs (AWS SES /CL0/, CJ `/type/dlg/`, encoded path).
+    let path_magic: bool = sh_find_from(p.path, "://", 0u64) is .Some(_)
+        || sh_find_from(p.path, ":%", 0u64) is .Some(_)
+        || sh_find_from(p.path, "%3a", 0u64) is .Some(_)
+        || sh_find_from(p.path, "%3A", 0u64) is .Some(_)
+        || sh_find_from(p.path, "aHR0", 0u64) is .Some(_)
+        || sh_find_from(p.path, "/eyJ", 0u64) is .Some(_)
+        || sh_find_from(p.path, ".eyJ", 0u64) is .Some(_)
+    if structural || path_magic {
+        if sh_path_embedded_target(p.path) is .Some(t) {
+            if t != current && sh_parse_url(t) is .Some(_) {
+                return .Some(UnwrapTarget { target: t, via: "path -> ${host}" })
+            }
+        }
+    }
+    if !structural {
+        return .None
+    }
+
+    // href.li style bare query (`https://href.li/?https://target`).
+    if segs.len() == 1u64 && !segs[0].has_eq && sh_startswith_http(segs[0].raw) {
+        if sh_decode_candidate(segs[0].raw) is .Some(t) {
+            if t != current && sh_parse_url(t) is .Some(_) {
+                return .Some(UnwrapTarget { target: t, via: "bare -> ${host}" })
+            }
+        }
+    }
+
+    let is_bounce: bool = sh_host_is_esp_bounce(host)
+    for seg in segs {
+        let k: str = sh_ascii_lower(seg.key)
+        let allowed: bool = false
+        for i in 0..SH_CARRIER_KEYS.len() {
+            if SH_CARRIER_KEYS[i] == k {
+                allowed = true
+                break
+            }
+        }
+        if !allowed {
+            continue
+        }
+        // Scope specialized carrier keys to their ecosystems.
+        if k == "adurl" && !(sh_find_from(host, "google", 0u64) is .Some(_) || sh_find_from(host, "doubleclick.", 0u64) is .Some(_)) {
+            continue
+        }
+        if k == "uddg" && !host.ends_with("duckduckgo.com") {
+            continue
+        }
+        if k == "ued" && !(host.ends_with("awin1.com") || host.ends_with("zenaps.com")) {
+            continue
+        }
+        if k == "murl" && !(host.ends_with("linksynergy.com") || sh_find_from(host, "rakuten", 0u64) is .Some(_) || host.starts_with("click.")) {
+            continue
+        }
+        if (k == "upn" || k == "payload" || k == "data" || k == "encoded" || k == "uri") && !is_bounce {
+            continue
+        }
+        if k == "z" && host != "t.umblr.com" {
+            continue
+        }
+        if sh_decode_candidate(seg.value) is .Some(t_in) {
+            let t: str = if host == "disq.us" { sh_strip_disqus_hash(t_in) } else { t_in.clone() }
+            if t != current && sh_parse_url(t) is .Some(_) {
+                return .Some(UnwrapTarget { target: t, via: "unwrap(${k}) from ${host}" })
+            }
+        }
+        // Some wrappers put the URL in the raw (still encoded) value while the
+        // decoded value already matched the carrier rules above.
+    }
+    .None
+}
+
+/// Repeatedly unwraps nested redirect wrappers up to `max_depth` hops.
+pub fn sh_unwrap_loop(raw: str, max_depth: u64) -> UnwrapResult {
+    let hops: Vec<str> = []
+    let current: str = raw.trim().clone()
+    let depth: u64 = 0u64
+    while depth < max_depth {
+        if sh_parse_url(current) is .Some(p) {
+            if sh_unwrap_once(p) is .Some(step) {
+                hops.push(step.via)
+                current = step.target.trim().clone()
+                depth += 1u64
+                continue
+            }
+        }
+        break
+    }
+    UnwrapResult { url: current, hops, changed: hops.len() > 0u64 }
+}

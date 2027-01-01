@@ -1,0 +1,638 @@
+/// Shuddhi — command-line interface (`shuddhi.main`).
+namespace shuddhi
+
+pub const SH_VERSION: str = "0.6.0"
+
+priv fn sh_write(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch { _ => () }
+}
+
+priv fn sh_stdin_all() -> str needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Stdio.read_in(mut buf) catch { _ => 0u64 }
+        if n == 0u64 {
+            break
+        }
+    }
+    buf.into_str_lossy()
+}
+
+priv fn sh_read_file(path: str) -> str needs { std.sys.Fs } {
+    let present: bool = std.sys.Fs.exists(path) catch { _ => false }
+    if !present {
+        return ""
+    }
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+priv fn sh_write_file(path: str, text: str) needs { std.sys.Fs } {
+    std.sys.write_text(path, text) catch { _ => () }
+}
+
+priv fn sh_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SHUDDHI_HOME") is .Some(v) {
+        if v.len() > 0u64 {
+            return v.clone()
+        }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(v) {
+        if v.len() > 0u64 {
+            return "${v}/shuddhi"
+        }
+    }
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    "${home}/.local/share/shuddhi"
+}
+
+priv fn sh_mem_path() -> str needs { std.sys.Env } {
+    "${sh_data_dir()}/memory.tsv"
+}
+
+priv fn sh_stats_path() -> str needs { std.sys.Env } {
+    "${sh_data_dir()}/stats.tsv"
+}
+
+priv fn sh_last_path() -> str needs { std.sys.Env } {
+    "${sh_data_dir()}/last.tsv"
+}
+
+priv fn sh_load_memory_file() -> Memory needs { std.sys.Fs, std.sys.Env } {
+    let text: str = sh_read_file(sh_mem_path())
+    sh_memory_parse(text)
+}
+
+priv fn sh_save_memory_file(m: view Memory) needs { std.sys.Fs, std.sys.Env } {
+    let dir: str = sh_data_dir()
+    std.sys.Fs.make_dir_all(dir) catch { _ => () }
+    sh_write_file(sh_mem_path(), sh_memory_serialize(m))
+}
+
+/// Persistent counters shown by `shuddhi stats`.
+pub struct Stats {
+    pub cleaned_total: u64
+    pub params_removed: u64
+    pub bytes_saved: u64
+}
+
+priv fn sh_load_stats() -> Stats needs { std.sys.Fs, std.sys.Env } {
+    let st: Stats = Stats { cleaned_total: 0u64, params_removed: 0u64, bytes_saved: 0u64 }
+    let text: str = sh_read_file(sh_stats_path())
+    for line in text.lines() {
+        let cols: Vec<str> = line.trim().split("\t")
+        if cols.len() >= 2u64 {
+            let n: u64 = std.num.parse_u64(cols[1]) ?? 0u64
+            if cols[0] == "cleaned" {
+                st.cleaned_total = n
+            } else if cols[0] == "params_removed" {
+                st.params_removed = n
+            } else if cols[0] == "bytes_saved" {
+                st.bytes_saved = n
+            }
+        }
+    }
+    st
+}
+
+priv fn sh_save_stats(st: view Stats) needs { std.sys.Fs, std.sys.Env } {
+    std.sys.Fs.make_dir_all(sh_data_dir()) catch { _ => () }
+    let text: str = "cleaned\t${st.cleaned_total}\nparams_removed\t${st.params_removed}\nbytes_saved\t${st.bytes_saved}\n"
+    sh_write_file(sh_stats_path(), text)
+}
+
+priv fn sh_record_run(o: view CleanOutcome, preset: Preset) needs { std.sys.Fs, std.sys.Env } {
+    let st: Stats = sh_load_stats()
+    st.cleaned_total += 1u64
+    st.params_removed += o.removed.len()
+    if o.bytes_saved > 0i64 {
+        st.bytes_saved += o.bytes_saved.to_u64()
+    }
+    sh_save_stats(st)
+    // Remember the first removed query parameter for `undo`.
+    if o.removed.len() > 0u64 {
+        for i in 0..o.removed.len() {
+            if o.removed.get_view(i) is .Some(r) {
+                if r.location == "query" {
+                    let rec: str = "${o.host}\n${r.key}\n${o.original}\n"
+                    sh_write_file(sh_last_path(), rec)
+                    break
+                }
+            }
+        }
+    }
+    let _ = preset
+}
+
+priv fn sh_help_text() -> str {
+    let h: str = ""
+    h.push("Shuddhi ${SH_VERSION} — fast, private URL purification written in Blood\n\n")
+    h.push("USAGE\n")
+    h.push("  shuddhi <command> [options] [input]\n\n")
+    h.push("COMMANDS\n")
+    h.push("  clean [url|-]        Strip trackers and unwrap redirects; prints the clean URL/text\n")
+    h.push("  explain [url|-]      Show every removed/kept parameter with layer, score and reason\n")
+    h.push("  scan [text|-]        Clean every URL inside text (clipboard, notes, mail)\n  batch                Clean one URL per stdin line (newline-delimited batch mode)\n")
+    h.push("  bench                Run the built-in / fixture benchmark and latency test\n")
+    h.push("  rules                Show the engine's knowledge (tracker families, domains)\n")
+    h.push("  stats                Show lifetime counters\n")
+    h.push("  allow <host> <key>   Always keep a parameter on a host\n")
+    h.push("  deny <host> <key>    Always strip a parameter on a host\n")
+    h.push("  undo                 Restore the last cleaned URL and remember the exception\n")
+    h.push("  doctor               Environment and engine self-check\n")
+    h.push("  version              Print version\n\n")
+    h.push("OPTIONS\n")
+    h.push("  --preset <name>      conservative | balanced | strict | share_ready (default: balanced)\n")
+    h.push("  --json               Machine-readable JSON output\n")
+    h.push("  --color              Force ANSI colour in explain output\n")
+    h.push("  --corpus <file>      Fixture corpus for `bench` (URL corpus JSON)\n")
+    h.push("  --iter <n>           Iterations for `bench` latency loop (default 50)\n")
+    h.push("  --max-depth <n>      Max redirect hops to unwrap (default 10)\n")
+    h.push("\nEXAMPLES\n")
+    h.push("  shuddhi clean \"https://youtu.be/dQw4w9WgXcQ?si=ShareTok&t=42&utm_source=social\"\n")
+    h.push("  shuddhi explain \"https://www.figma.com/design/abcXYZ/System?node-id=102-44&t=AbC&utm_source=slack\"\n")
+    h.push("  pbpaste | shuddhi clean -\n")
+    h.push("  shuddhi bench --corpus data/url_corpus.json\n")
+    h
+}
+
+priv fn sh_cmd_clean(positional: view Vec<str>, preset: Preset, json: bool, opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let mem: Memory = sh_load_memory_file()
+    if positional.len() == 0u64 || (positional[0] == "-") {
+        let text: str = sh_stdin_all()
+        let t: TextOutcome = sh_clean_text_with_memory(text, opts, mem.entries)
+        if json {
+            sh_write("${sh_text_outcome_json(t, preset)}\n")
+        } else {
+            sh_write(t.cleaned.clone())
+        }
+        return 0u8
+    }
+    if positional.len() == 1u64 {
+        let raw: str = positional[0].clone()
+        let o: CleanOutcome = sh_clean_url_with_memory(raw, opts, mem.entries)
+        if o.changed {
+            sh_record_run(o, preset)
+        }
+        if json {
+            sh_write("${sh_outcome_json(o, preset, false)}\n")
+        } else {
+            sh_write("${o.cleaned}\n")
+        }
+        return 0u8
+    }
+    // Multiple words: treat as free text.
+    let text: str = ""
+    for i in 0..positional.len() {
+        if i > 0u64 {
+            text.push(" ")
+        }
+        text.push(positional[i])
+    }
+    let t: TextOutcome = sh_clean_text_with_memory(text, opts, mem.entries)
+    if json {
+        sh_write("${sh_text_outcome_json(t, preset)}\n")
+    } else {
+        sh_write("${t.cleaned}\n")
+    }
+    0u8
+}
+
+priv fn sh_cmd_explain(positional: view Vec<str>, preset: Preset, json: bool, color: bool, opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let raw: str = if positional.len() > 0u64 && positional[0] != "-" {
+        positional[0].clone()
+    } else {
+        sh_stdin_all().trim().clone()
+    }
+    let mem: Memory = sh_load_memory_file()
+    let o: CleanOutcome = sh_clean_url_with_memory(raw, opts, mem.entries)
+    if o.changed {
+        sh_record_run(o, preset)
+    }
+    if json {
+        sh_write("${sh_outcome_json(o, preset, color)}\n")
+    } else {
+        sh_write(sh_explain_human(o, preset, color))
+    }
+    0u8
+}
+
+priv fn sh_cmd_scan(positional: view Vec<str>, preset: Preset, json: bool, opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let text: str = if positional.len() > 0u64 && positional[0] != "-" {
+        if positional.len() == 1u64 {
+            positional[0].clone()
+        } else {
+            let joined: str = ""
+            for i in 0..positional.len() {
+                if i > 0u64 {
+                    joined.push(" ")
+                }
+                joined.push(positional[i])
+            }
+            joined
+        }
+    } else {
+        sh_stdin_all()
+    }
+    let mem: Memory = sh_load_memory_file()
+    let t: TextOutcome = sh_clean_text_with_memory(text, opts, mem.entries)
+    if json {
+        sh_write("${sh_text_outcome_json(t, preset)}\n")
+    } else {
+        sh_write(t.cleaned.clone())
+        if t.changed {
+            sh_write("\n")
+        }
+    }
+    0u8
+}
+
+priv fn sh_cmd_batch(preset: Preset, json: bool, opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let text: str = sh_stdin_all()
+    let mem: Memory = sh_load_memory_file()
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.len() == 0u64 {
+            sh_write("\n")
+            continue
+        }
+        let o: CleanOutcome = sh_clean_url_with_memory(t, opts, mem.entries)
+        if json {
+            sh_write("${sh_outcome_json(o, preset, false)}\n")
+        } else {
+            sh_write("${o.cleaned}\n")
+        }
+    }
+    0u8
+}
+
+priv fn sh_builtin_cases() -> Vec<CorpusCase> {
+    let cases: Vec<CorpusCase> = []
+    cases.push(CorpusCase { name: "youtube", input: "https://youtu.be/dQw4w9WgXcQ?si=ShareTok&t=42&utm_source=social", expected: "https://youtu.be/dQw4w9WgXcQ?t=42", expect_changed: true })
+    cases.push(CorpusCase { name: "figma", input: "https://www.figma.com/design/abcXYZ/System?node-id=102-44&t=AbC&utm_source=slack", expected: "https://www.figma.com/design/abcXYZ/System?node-id=102-44&t=AbC", expect_changed: true })
+    cases.push(CorpusCase { name: "amazon", input: "https://www.amazon.com/dp/B08N5WRWNW/ref=sr_1_1?tag=partner-20&psc=1&qid=1234567890&sr=1-1&utm_source=x", expected: "https://www.amazon.com/dp/B08N5WRWNW?psc=1", expect_changed: true })
+    cases.push(CorpusCase { name: "signed_s3", input: "https://bucket.s3.amazonaws.com/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abcd&X-Amz-Expires=3600&utm_source=x", expected: "https://bucket.s3.amazonaws.com/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abcd&X-Amz-Expires=3600&utm_source=x", expect_changed: false })
+    cases.push(CorpusCase { name: "oauth", input: "https://accounts.example.com/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&response_type=code&state=xyz", expected: "https://accounts.example.com/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&response_type=code&state=xyz", expect_changed: false })
+    cases.push(CorpusCase { name: "facebook", input: "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.org%2F%3Futm_source%3Dfb%26id%3D7&h=AT123", expected: "https://example.org/?id=7", expect_changed: true })
+    cases.push(CorpusCase { name: "amp", input: "https://www.google.com/amp/s/example.com/post?utm_source=amp", expected: "https://example.com/post", expect_changed: true })
+    cases.push(CorpusCase { name: "safelinks", input: "https://nam02.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.com%2Fpath%3Futm_source%3Dmail&data=05%7C01%7C", expected: "https://example.com/path", expect_changed: true })
+    cases.push(CorpusCase { name: "bing", input: "https://www.bing.com/ck/a?!&&p=abc&u=a1aHR0cHM6Ly9leGFtcGxlLmNvbS9wYWdlP3V0bV9zb3VyY2U9YmluZw&ntb=1", expected: "https://example.com/page", expect_changed: true })
+    cases.push(CorpusCase { name: "google_search", input: "https://www.google.com/search?q=blood+lang&oq=blood&ved=xyz&hl=en", expected: "https://www.google.com/search?q=blood+lang&hl=en", expect_changed: true })
+    cases.push(CorpusCase { name: "reddit", input: "https://www.reddit.com/r/rust/comments/abc123/title/?utm_source=share&share_id=xyz&rdt=123", expected: "https://www.reddit.com/r/rust/comments/abc123/title/", expect_changed: true })
+    cases.push(CorpusCase { name: "spotify", input: "https://open.spotify.com/track/abc123?si=xyz&utm_source=copy-link", expected: "https://open.spotify.com/track/abc123", expect_changed: true })
+    cases.push(CorpusCase { name: "x", input: "https://x.com/user/status/1234567890?s=20&t=AbCdEf", expected: "https://x.com/user/status/1234567890", expect_changed: true })
+    cases.push(CorpusCase { name: "github_ref", input: "https://github.com/owner/repo/blob/main/src/a.rs?ref=main&utm_source=x", expected: "https://github.com/owner/repo/blob/main/src/a.rs?ref=main", expect_changed: true })
+    cases.push(CorpusCase { name: "benign", input: "https://example.com/blog?author=nikhil&page=2", expected: "https://example.com/blog?author=nikhil&page=2", expect_changed: false })
+    cases.push(CorpusCase { name: "tracker_stack", input: "https://www.example.com/articles/cool?utm_source=news&utm_medium=email&fbclid=IwAR0abc&gclid=Cj0KCQ&mc_cid=abc&mc_eid=def&id=42&lang=en#utm_campaign=x", expected: "https://www.example.com/articles/cool?id=42&lang=en", expect_changed: true })
+    cases
+}
+
+priv fn sh_percentile(sorted: view Vec<u64>, p: u64) -> u64 {
+    if sorted.len() == 0u64 {
+        return 0u64
+    }
+    let rank: u64 = (sorted.len() * p) / 100u64
+    let idx: u64 = if rank >= sorted.len() { sorted.len() - 1u64 } else { rank }
+    sorted[idx]
+}
+
+priv fn sh_cmd_bench(corpus_path: str, preset: Preset, json: bool, iterations_in: u64, opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let cases: Vec<CorpusCase> = []
+    let corpus_label: str = "built-in"
+    if corpus_path.len() > 0u64 {
+        let raw: str = sh_read_file(corpus_path)
+        if raw.len() == 0u64 {
+            sh_write("shuddhi: cannot read corpus ${corpus_path}\n")
+            return 1u8
+        }
+        let decoded = std.json.decode<Vec<CorpusCase>>(raw) catch { std.json.Bad { .. } => {
+            sh_write("shuddhi: invalid corpus JSON: ${corpus_path}\n")
+            return 1u8
+        } }
+        for c in decoded {
+            cases.push(CorpusCase { name: c.name.clone(), input: c.input.clone(), expected: c.expected.clone(), expect_changed: c.expect_changed })
+        }
+        corpus_label = corpus_path.clone()
+    } else {
+        let b: Vec<CorpusCase> = sh_builtin_cases()
+        for c in b {
+            cases.push(CorpusCase { name: c.name.clone(), input: c.input.clone(), expected: c.expected.clone(), expect_changed: c.expect_changed })
+        }
+    }
+    if cases.len() == 0u64 {
+        sh_write("shuddhi: corpus is empty\n")
+        return 1u8
+    }
+    let iterations: u64 = if iterations_in == 0u64 { 1u64 } else { iterations_in }
+    let passed: u64 = 0u64
+    let breakage: u64 = 0u64
+    let missed: u64 = 0u64
+    let mismatched: u64 = 0u64
+    let failures: Vec<str> = []
+    let samples: Vec<u64> = []
+    let t0: u64 = std.perf.now_ns()
+    for it in 0..iterations {
+        for ci in 0..cases.len() {
+            if cases.get_view(ci) is .Some(c) {
+                let u0: u64 = std.perf.now_ns()
+                let o: CleanOutcome = sh_clean_url(c.input, opts)
+                let dt: u64 = std.perf.now_ns() - u0
+                if samples.len() < 400_000u64 {
+                    samples.push(dt)
+                }
+                if it == 0u64 {
+                    if o.cleaned == c.expected {
+                        passed += 1u64
+                    } else if !c.expect_changed && o.changed {
+                        breakage += 1u64
+                        if failures.len() < 600u64 {
+                            failures.push("✗ BREAKAGE ${c.name}: expected untouched, got ${sh_preview(o.cleaned, 120u64)}")
+                        }
+                    } else if c.expect_changed && !o.changed {
+                        missed += 1u64
+                        if failures.len() < 600u64 {
+                            failures.push("✗ MISSED   ${c.name}: still ${sh_preview(o.cleaned, 120u64)}")
+                        }
+                    } else {
+                        mismatched += 1u64
+                        if failures.len() < 600u64 {
+                            failures.push("✗ DIFFER   ${c.name}: expected ${sh_preview(c.expected, 100u64)} | got ${sh_preview(o.cleaned, 100u64)}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let elapsed: u64 = std.perf.now_ns() - t0
+    let total_runs: u64 = cases.len() * iterations
+    let avg_ns: u64 = elapsed / total_runs
+    let total: u64 = cases.len()
+    let accuracy: f32 = passed.to_f32() * 100.0 / total.to_f32()
+    samples.sort()
+    let p50: u64 = sh_percentile(samples, 50u64)
+    let p99: u64 = sh_percentile(samples, 99u64)
+    if json {
+        let out: str = ""
+        out.push("{\"corpus\":\"${sh_json_escape(corpus_label)}\",\"total\":${total},\"exact\":${passed},\"accuracy_pct\":${sh_fmt2(accuracy)},\"breakage\":${breakage},\"missed\":${missed},\"mismatch\":${mismatched},\"avg_us\":${sh_fmt2(avg_ns.to_f32() / 1000.0)},\"p50_us\":${sh_fmt2(p50.to_f32() / 1000.0)},\"p99_us\":${sh_fmt2(p99.to_f32() / 1000.0)},\"iterations\":${iterations},\"elapsed_ms\":${sh_fmt2(elapsed.to_f32() / 1_000_000.0)},\"failures\":[")
+        for i in 0..failures.len() {
+            if i > 0u64 {
+                out.push(",")
+            }
+            out.push("\"${sh_json_escape(failures[i])}\"")
+        }
+        out.push("]}")
+        sh_write("${out}\n")
+        return if passed == total { 0u8 } else { 3u8 }
+    }
+    let r: str = ""
+    r.push("Shuddhi URLBench (Blood)\n")
+    r.push("  corpus       ${corpus_label} ($total cases × $iterations)\n")
+    r.push("  preset       ${sh_preset_name(preset)}\n")
+    r.push("  exact match  $passed/$total  (${sh_fmt2(accuracy)}%)\n")
+    r.push("  breakage     $breakage   missed $missed   mismatch $mismatched\n")
+    r.push("  latency      ${sh_fmt2(avg_ns.to_f32() / 1000.0)} µs avg  ·  p50 ${sh_fmt2(p50.to_f32() / 1000.0)} µs  ·  p99 ${sh_fmt2(p99.to_f32() / 1000.0)} µs\n")
+    r.push("  total time   ${sh_fmt2(elapsed.to_f32() / 1_000_000.0)} ms  (${sh_fmt2((total_runs.to_f32() * 1_000_000_000.0) / elapsed.to_f32() / 1000.0)}k URLs/s)\n")
+    if failures.len() > 0u64 {
+        r.push("\n  failures\n")
+        for i in 0..failures.len() {
+            r.push("    ${failures[i]}\n")
+        }
+    }
+    sh_write(r)
+    if passed == total { 0u8 } else { 3u8 }
+}
+
+priv fn sh_cmd_rules() -> u8 needs { std.sys.Stdio } {
+    let r: str = ""
+    r.push("Shuddhi knowledge base\n\n")
+    r.push("  layer 1  guardrails      signed URLs (SigV4/GCS/Azure SAS/CloudFront/Imgix/Cloudinary)\n")
+    r.push("                           OAuth/OIDC/SAML, PKCE, capability tokens, opt-out, checkout\n")
+    r.push("                           functional state (q, page, sort, filter, id, lang, v, t, ref)\n")
+    r.push("  layer 2  unwrapper       l.facebook, l.instagram, google /url & AMP, safelinks,\n")
+    r.push("                           proofpoint v1-v3, sendgrid/hubspot/mailchimp bounce, bing a1,\n")
+    r.push("                           yahoo RU=, vk away, steam linkfilter, slack-redir, ddg uddg\n")
+    r.push("  layer 3  classifier      18-feature logistic model (bias -1.65, 18 weights)\n")
+    r.push("                           entropy, value signatures, key morphology, 17 interactions\n")
+    r.push("                           two-pass factor-graph sibling propagation\n")
+    r.push("  layer 4  domain priors   amazon .de/.in/.co.jp, flipkart, temu, youtube, x, spotify,\n")
+    r.push("                           tiktok, reddit, instagram, facebook, threads, linkedin, medium,\n")
+    r.push("                           google search/docs/drive/play/maps, airbnb, etsy, bilibili,\n")
+    r.push("                           apple music, ebay, aliexpress, substack, netflix, notion,\n")
+    r.push("                           whatsapp, zomato, nytimes, figma, zoom, booking, pinterest\n")
+    r.push("  layer 5  memory          per-host user allow/deny overrides (memory.tsv)\n")
+    r.push("  hygiene  unicode         zero-width / bidi watermarks, mixed-script homographs\n")
+    r.push("  presets  conservative (strip ≥ 0.90) · balanced (≥ 0.62) · strict (≥ 0.55)\n")
+    r.push("           share_ready (≥ 0.55 + Amazon /dp/ASIN path canonicalization)\n")
+    sh_write(r)
+    0u8
+}
+
+priv fn sh_cmd_stats() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let st: Stats = sh_load_stats()
+    let mem: Memory = sh_load_memory_file()
+    let r: str = ""
+    r.push("Shuddhi stats\n")
+    r.push("  cleans      ${st.cleaned_total}\n")
+    r.push("  params      ${st.params_removed} removed\n")
+    r.push("  saved       ${st.bytes_saved} bytes\n")
+    r.push("  memory      ${mem.entries.len()} learned rule(s)\n")
+    r.push("  data dir    ${sh_data_dir()}\n")
+    sh_write(r)
+    0u8
+}
+
+priv fn sh_cmd_train(positional: view Vec<str>, allow: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    if positional.len() < 2u64 {
+        sh_write("shuddhi: usage: shuddhi ${if allow { "allow" } else { "deny" }} <host> <key>\n")
+        return 1u8
+    }
+    let mem: Memory = sh_load_memory_file()
+    let host: str = sh_ascii_lower(positional[0])
+    let key: str = sh_ascii_lower(positional[1])
+    if allow {
+        sh_memory_set(mut mem, host, key, .Allow)
+    } else {
+        sh_memory_set(mut mem, host, key, .Strip)
+    }
+    sh_save_memory_file(mem)
+    sh_write("shuddhi: remembered ${if allow { "allow" } else { "deny" }} for ${host} · ${key}\n")
+    0u8
+}
+
+priv fn sh_cmd_undo() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let text: str = sh_read_file(sh_last_path())
+    if text.trim().len() == 0u64 {
+        sh_write("shuddhi: nothing to undo\n")
+        return 1u8
+    }
+    let lines: Vec<str> = text.split("\n")
+    if lines.len() < 3u64 {
+        sh_write("shuddhi: nothing to undo\n")
+        return 1u8
+    }
+    let host: str = lines[0].trim().clone()
+    let key: str = lines[1].trim().clone()
+    let original: str = lines[2].trim().clone()
+    if host.len() > 0u64 && key.len() > 0u64 {
+        let mem: Memory = sh_load_memory_file()
+        sh_memory_set(mut mem, host, key, .Allow)
+        sh_save_memory_file(mem)
+    }
+    sh_write_file(sh_last_path(), "")
+    sh_write(original)
+    sh_write("\n")
+    sh_write("shuddhi: restored the original URL and remembered ${host} · ${key}\n")
+    0u8
+}
+
+priv fn sh_cmd_doctor() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let r: str = ""
+    let ok: str = "✓"
+    let dir: str = sh_data_dir()
+    r.push("Shuddhi doctor\n")
+    r.push("  ${ok} version        ${SH_VERSION} (Blood)\n")
+    r.push("  ${ok} data dir       ${dir}\n")
+    let mem: Memory = sh_load_memory_file()
+    r.push("  ${ok} memory rules   ${mem.entries.len()}\n")
+    let opts: Options = sh_options(.Balanced)
+    let o: CleanOutcome = sh_clean_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc&utm_source=x", opts)
+    let smoke_ok: bool = o.cleaned == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    r.push("  ${if smoke_ok { ok } else { "✗" }} engine smoke   ${o.cleaned}\n")
+    r.push("  ${ok} latency        ${sh_fmt_ns(o.elapsed_ns)} on smoke URL\n")
+    let corpus_ok: bool = std.sys.Fs.exists("data/url_corpus.json") catch { _ => false }
+    r.push("  ${if corpus_ok { ok } else { "·" }} fixture corpus ${if corpus_ok { "found at data/url_corpus.json" } else { "not in cwd (optional)" }}\n")
+    sh_write(r)
+    if smoke_ok { 0u8 } else { 1u8 }
+}
+
+fn sh_cli() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 {
+        sh_write(sh_help_text())
+        return 0u8
+    }
+    let cmd: str = args[0].clone()
+    let preset: Preset = .Balanced
+    let json: bool = false
+    let color: bool = false
+    let corpus_path: str = ""
+    let iterations: u64 = 50u64
+    let max_depth: u64 = 10u64
+    let positional: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args.get_view(i) is .Some(a) {
+            if a == "--json" {
+                json = true
+            } else if a == "--color" {
+                color = true
+            } else if a == "--preset" {
+                if args.get_view(i + 1u64) is .Some(v) {
+                    if sh_parse_preset(v) is .Some(p) {
+                        preset = p
+                    } else {
+                        sh_write("shuddhi: unknown preset '${v}'\n")
+                        return 2u8
+                    }
+                    i += 1u64
+                }
+            } else if a.starts_with("--preset=") {
+                let v: str = a[9u64..a.len()].clone()
+                if sh_parse_preset(v) is .Some(p) {
+                    preset = p
+                } else {
+                    sh_write("shuddhi: unknown preset '${v}'\n")
+                    return 2u8
+                }
+            } else if a == "--corpus" {
+                if args.get_view(i + 1u64) is .Some(v) {
+                    corpus_path = v.to_owned()
+                    i += 1u64
+                }
+            } else if a == "--iter" {
+                if args.get_view(i + 1u64) is .Some(v) {
+                    iterations = std.num.parse_u64(v) ?? 50u64
+                    i += 1u64
+                }
+            } else if a == "--max-depth" {
+                if args.get_view(i + 1u64) is .Some(v) {
+                    max_depth = std.num.parse_u64(v) ?? 10u64
+                    i += 1u64
+                }
+            } else if a == "--help" || a == "-h" {
+                sh_write(sh_help_text())
+                return 0u8
+            } else if a == "--version" || a == "-V" {
+                sh_write("shuddhi ${SH_VERSION}\n")
+                return 0u8
+            } else {
+                positional.push(a.to_owned())
+            }
+        }
+        i += 1u64
+    }
+
+    let base: Options = sh_options(preset)
+    let opts: Options = Options { preset: base.preset, strip_text_fragments: base.strip_text_fragments, max_unwrap_depth: max_depth }
+
+    if cmd == "clean" {
+        return sh_cmd_clean(positional, preset, json, opts)
+    }
+    if cmd == "explain" {
+        return sh_cmd_explain(positional, preset, json, color, opts)
+    }
+    if cmd == "scan" {
+        return sh_cmd_scan(positional, preset, json, opts)
+    }
+    if cmd == "batch" {
+        return sh_cmd_batch(preset, json, opts)
+    }
+    if cmd == "bench" {
+        return sh_cmd_bench(corpus_path, preset, json, iterations, opts)
+    }
+    if cmd == "rules" {
+        return sh_cmd_rules()
+    }
+    if cmd == "stats" {
+        return sh_cmd_stats()
+    }
+    if cmd == "allow" {
+        return sh_cmd_train(positional, true)
+    }
+    if cmd == "deny" {
+        return sh_cmd_train(positional, false)
+    }
+    if cmd == "undo" {
+        return sh_cmd_undo()
+    }
+    if cmd == "doctor" {
+        return sh_cmd_doctor()
+    }
+    if cmd == "version" {
+        sh_write("shuddhi ${SH_VERSION}\n")
+        return 0u8
+    }
+    if cmd == "help" {
+        sh_write(sh_help_text())
+        return 0u8
+    }
+    // Convenience: `shuddhi <url>` cleans the URL directly.
+    if cmd.starts_with("http://") || cmd.starts_with("https://") {
+        let raw: str = cmd.clone()
+        let mem: Memory = sh_load_memory_file()
+        let o: CleanOutcome = sh_clean_url_with_memory(raw, opts, mem.entries)
+        if o.changed {
+            sh_record_run(o, preset)
+        }
+        sh_write("${o.cleaned}\n")
+        return 0u8
+    }
+    sh_write("shuddhi: unknown command '${cmd}' — run `shuddhi help`\n")
+    2u8
+}
+
+/// Program entry: provides the host layer and dispatches the CLI.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        sh_cli()
+    }
+}

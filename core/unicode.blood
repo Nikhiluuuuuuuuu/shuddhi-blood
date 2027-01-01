@@ -1,0 +1,348 @@
+/// Unicode hygiene, invisible-watermark scrubbing, homograph inspection and
+/// linear-time URL scanning over arbitrary text.
+namespace shuddhi
+
+/// A hostname that deserves a second look before the user trusts it.
+pub struct HomographWarning {
+    pub host: str
+    pub kind: str
+    pub message: str
+}
+
+/// Half-open byte span of a URL found inside a larger string.
+@derive(Copy, Eq, Show)
+pub struct UrlSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Codepoint predicate for invisible characters that carry no visible meaning
+/// and are frequently used as clipboard tracking watermarks.
+pub fn sh_is_invisible_cp(cp: u32) -> bool {
+    if cp == 173u32 || cp == 847u32 || cp == 1564u32 || cp == 65279u32 {
+        return true
+    }
+    if cp == 8203u32 || cp == 8204u32 || cp == 8205u32 || cp == 8206u32 || cp == 8207u32 {
+        return true
+    }
+    if cp >= 8234u32 && cp <= 8238u32 {
+        return true
+    }
+    if cp >= 8288u32 && cp <= 8292u32 {
+        return true
+    }
+    if cp >= 8294u32 && cp <= 8297u32 {
+        return true
+    }
+    if cp >= 6155u32 && cp <= 6158u32 {
+        return true
+    }
+    if cp >= 180 && cp <= 180 {
+        return false
+    }
+    false
+}
+
+/// Removes invisible zero-width / bidi-control watermarks. Returns the cleaned
+/// text and the number of codepoints removed. Zero allocations when clean.
+pub fn sh_strip_invisible(s: str) -> (str, u64) {
+    let at: u64 = 0u64
+    let started: bool = false
+    let removed: u64 = 0u64
+    let out: str = ""
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        if sh_is_invisible_cp(cp) {
+            if !started {
+                let pre: str = s[0u64..at]
+                out.push(pre)
+                started = true
+            }
+            removed += 1u64
+        } else if started {
+            let chunk: str = s[at..at + d.len]
+            out.push(chunk)
+        }
+        at += d.len
+    }
+    if !started {
+        return (s.clone(), 0u64)
+    }
+    (out, removed)
+}
+
+/// True when the string contains any invisible watermark codepoint.
+pub fn sh_has_invisible(s: str) -> bool {
+    let at: u64 = 0u64
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        if sh_is_invisible_cp(cp) {
+            return true
+        }
+        at += d.len
+    }
+    false
+}
+
+/// Unicode script bucket for a codepoint (0 = Latin/ASCII, 1 = Cyrillic,
+/// 2 = Greek, 3 = Hebrew, 4 = Arabic, 5 = CJK, 6 = Indic, 7 = other).
+pub fn sh_script_of(cp: u32) -> u8 {
+    if cp < 128u32 {
+        return 0u8
+    }
+    if cp >= 192u32 && cp <= 591u32 {
+        return 0u8
+    }
+    if cp >= 0x1E00u32 && cp <= 0x1EFFu32 {
+        return 0u8
+    }
+    if cp >= 0x0400u32 && cp <= 0x052Fu32 {
+        return 1u8
+    }
+    if cp >= 0x0370u32 && cp <= 0x03FFu32 {
+        return 2u8
+    }
+    if cp >= 0x0590u32 && cp <= 0x05FFu32 {
+        return 3u8
+    }
+    if cp >= 0x0600u32 && cp <= 0x06FFu32 {
+        return 4u8
+    }
+    if cp >= 0x0750u32 && cp <= 0x077Fu32 {
+        return 4u8
+    }
+    if cp >= 0x0900u32 && cp <= 0x0DFFu32 {
+        return 6u8
+    }
+    if (cp >= 0x4E00u32 && cp <= 0x9FFFu32) || (cp >= 0x3040u32 && cp <= 0x30FFu32) {
+        return 5u8
+    }
+    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 {
+        return 5u8
+    }
+    if cp >= 0x0E00u32 && cp <= 0x0E7Fu32 {
+        return 7u8
+    }
+    7u8
+}
+
+/// Inspects a hostname for punycode labels and mixed-script homographs.
+pub fn sh_inspect_host_homograph(host: str) -> Option<HomographWarning> {
+    if host.len() == 0u64 {
+        return .None
+    }
+    let has_punycode: bool = sh_find_from(host, "xn--", 0u64) is .Some(_)
+    let seen: [bool; 8] = [false, false, false, false, false, false, false, false]
+    let non_ascii: u64 = 0u64
+    let at: u64 = 0u64
+    while at < host.len() {
+        let d = std.text.decode_char(host, at)
+        let cp: u32 = d.c
+        if cp >= 128u32 {
+            non_ascii += 1u64
+        }
+        let sc: u8 = sh_script_of(cp)
+        let idx: u64 = sc.to_u64()
+        if idx < 8u64 {
+            seen[idx] = true
+        }
+        at += d.len
+    }
+    if non_ascii > 0u64 {
+        let scripts: u64 = 0u64
+        for k in 0..8u64 {
+            if seen[k] {
+                scripts += 1u64
+            }
+        }
+        if has_punycode || scripts >= 2u64 {
+            let msg: str = if scripts >= 2u64 {
+                "hostname mixes scripts (possible homograph spoof)"
+            } else {
+                "hostname uses a punycode label; verify the destination"
+            }
+            return .Some(HomographWarning {
+                host: host.clone()
+                kind: "homograph"
+                message: msg
+            })
+        }
+    }
+    if has_punycode {
+        return .Some(HomographWarning {
+            host: host.clone()
+            kind: "punycode"
+            message: "hostname uses a punycode label; verify the destination"
+        })
+    }
+    .None
+}
+
+/// Codepoints that terminate a URL when scanning free-form text.
+fn sh_is_url_terminator(b: u8) -> bool {
+    b <= 32u8
+        || b == 34u8
+        || b == 39u8
+        || b == 60u8
+        || b == 62u8
+        || b == 96u8
+        || b == 123u8
+        || b == 124u8
+        || b == 125u8
+        || b == 92u8
+        || b == 94u8
+}
+
+/// Trims trailing sentence punctuation and unmatched closing brackets from a
+/// candidate URL end position.
+fn sh_trim_url_end(text: str, start: u64, end_in: u64) -> u64 {
+    let end: u64 = end_in
+    while end > start {
+        let b: u8 = text.byte(end - 1u64)
+        if b == 46u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 63u8 || b == 33u8 {
+            end -= 1u64
+            continue
+        }
+        if b == 41u8 || b == 93u8 || b == 125u8 {
+            // Keep the bracket when the URL has a matching opening bracket.
+            let open: u8 = if b == 41u8 { 40u8 } else if b == 93u8 { 91u8 } else { 123u8 }
+            let opens: u64 = 0u64
+            let closes: u64 = 0u64
+            let i: u64 = start
+            while i < end {
+                let c: u8 = text.byte(i)
+                if c == open {
+                    opens += 1u64
+                } else if c == b {
+                    closes += 1u64
+                }
+                i += 1u64
+            }
+            if closes > opens {
+                end -= 1u64
+                continue
+            }
+        }
+        break
+    }
+    end
+}
+
+/// Scans text for every http(s) URL and returns their byte spans in order.
+pub fn sh_scan_http_urls(text: str) -> Vec<UrlSpan> {
+    let spans: Vec<UrlSpan> = []
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if (b == 104u8 || b == 72u8) && i + 7u64 < text.len() {
+            // http:// or https:// at a plausible boundary.
+            let boundary: bool = i == 0u64 || {
+                let prev: u8 = text.byte(i - 1u64)
+                prev <= 32u8 || prev == 40u8 || prev == 91u8 || prev == 60u8 || prev == 34u8 || prev == 39u8
+            }
+            if boundary {
+                let is_https: bool = sh_starts_ignore_case(text[i..text.len()], "https://")
+                let is_http: bool = sh_starts_ignore_case(text[i..text.len()], "http://")
+                if is_https || is_http {
+                    let scheme_len: u64 = if is_https { 8u64 } else { 7u64 }
+                    let end: u64 = i + scheme_len
+                    while end < text.len() {
+                        if sh_is_url_terminator(text.byte(end)) {
+                            break
+                        }
+                        end += 1u64
+                    }
+                    end = sh_trim_url_end(text, i, end)
+                    // Require something that looks like a host after the scheme.
+                    if end > i + scheme_len {
+                        spans.push(UrlSpan { start: i, end })
+                        i = end
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    spans
+}
+
+/// Returns the trimmed text when it is exactly one URL (optionally wrapped in
+/// `<...>` or parentheses), otherwise None.
+pub fn sh_extract_standalone_url(text: str) -> Option<UrlSpan> {
+    let t: str = text.trim()
+    if t.len() == 0u64 {
+        return .None
+    }
+    let start: u64 = 0u64
+    let end: u64 = t.len()
+    let first: u8 = t.byte(0u64)
+    if first == 60u8 || first == 40u8 {
+        let close: u8 = if first == 60u8 { 62u8 } else { 41u8 }
+        if t.byte(end - 1u64) == close {
+            start = 1u64
+            end -= 1u64
+        }
+    }
+    let inner: str = t[start..end]
+    if !(sh_starts_ignore_case(inner, "http://") || sh_starts_ignore_case(inner, "https://")) {
+        return .None
+    }
+    if sh_find_any_byte(inner, " \t\r\n", 0u64) is .Some(_) {
+        return .None
+    }
+    // Map the inner span back into the original text coordinates.
+    let lead: u64 = text.len() - text.trim_start().len()
+    .Some(UrlSpan { start: lead + start, end: lead + end })
+}
+
+/// Replaces each span in `text` with the corresponding replacement.
+pub fn sh_replace_spans(text: str, spans: [UrlSpan], replacements: [str]) -> str {
+    let out: str = ""
+    out.reserve(text.len())
+    let at: u64 = 0u64
+    for i in 0..spans.len() {
+        if i >= replacements.len() {
+            break
+        }
+        let sp = spans[i]
+        if sp.start > at {
+            out.push(text[at..sp.start])
+        }
+        out.push(replacements[i])
+        at = sp.end
+    }
+    if at < text.len() {
+        out.push(text[at..text.len()])
+    }
+    out
+}
+
+/// Left-trims ASCII whitespace, returning the byte offset of the first
+/// non-whitespace byte.
+pub fn sh_trim_start_offset(s: str) -> u64 {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Number of UTF-8 codepoints in `s` (used for length-normalized reporting).
+pub fn sh_codepoint_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    let at: u64 = 0u64
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        n += 1u64
+    }
+    n
+}

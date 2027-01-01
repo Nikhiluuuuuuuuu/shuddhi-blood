@@ -1,0 +1,417 @@
+/// Layer 1 guardrails and URL-shape predicates: cryptographic signatures,
+/// OAuth/OIDC/SAML handshakes, workflow tokens, functional state keys and
+/// redirect-gateway carriers.
+namespace shuddhi
+
+const SH_AUTH_CORE: [str; 34] = [
+    "code", "state", "nonce", "code_challenge", "code_challenge_method", "code_verifier",
+    "redirect_uri", "response_type", "response_mode", "client_id", "id_token", "access_token",
+    "refresh_token", "samlrequest", "samlresponse", "relaystate", "login_hint", "acr_values",
+    "authuser", "prompt", "scope", "otp", "verify_token", "magic_token", "confirm_token",
+    "activation_token", "unsubscribe_token", "action_token", "invitation_token",
+    "verification_token", "pwd", "passcode", "error", "client_secret",
+]
+
+const SH_AUTH_ALWAYS: [str; 37] = [
+    "code_challenge", "code_challenge_method", "code_verifier", "redirect_uri", "response_type",
+    "response_mode", "samlrequest", "samlresponse", "relaystate", "id_token", "access_token",
+    "refresh_token", "auth_token", "download_token", "magic_token", "verify_token",
+    "confirm_token", "activation_token", "unsubscribe_token", "action_token", "invitation_token",
+    "verification_token", "reset_token", "invite_token", "share_token", "csrf_token", "token",
+    "jwt", "ticket", "secret", "api_key", "apikey", "pwd", "passcode", "client_secret",
+    "oauth_token", "oauth_verifier",
+]
+
+const SH_ACTION_TOKENS: [str; 9] = [
+    "confirm_token", "activation_token", "unsubscribe_token", "action_token", "invitation_token",
+    "verification_token", "verify_token", "magic_token", "reset_token",
+]
+
+const SH_ACTION_VERBS: [str; 12] = [
+    "verify", "confirm", "unsubscribe", "optout", "opt-out", "activate", "deactivate",
+    "logout", "signout", "cancel", "delete", "decline",
+]
+
+const SH_IMMEDIATE_AUTH: [str; 9] = [
+    "code_challenge", "redirect_uri", "response_type", "samlrequest", "samlresponse",
+    "id_token", "access_token", "relaystate", "nonce",
+]
+
+const SH_CORE_FUNCTIONAL: [str; 98] = [
+    "q", "query", "search", "page", "p", "pg", "per_page", "page_size", "limit", "offset",
+    "cursor", "after", "before", "sort", "sort_by", "order", "order_by", "dir", "filter", "category",
+    "cat", "lang", "language", "locale", "hl", "gl", "currency", "format", "output", "theme",
+    "view", "mode", "tab", "step", "section", "list", "index", "playlist", "id", "item",
+    "post", "article", "doc", "file", "room", "channel", "thread", "msg", "comment",
+    "reply", "download", "raw", "embed", "autoplay", "width", "height", "w", "h", "zoom",
+    "z", "lat", "lon", "lng", "start", "end", "since", "until", "year", "month", "day",
+    "date", "alt", "gid", "range", "discount", "coupon", "couponcode", "coupon_code", "voucher",
+    "vouchercode", "discount_code", "unlocked_article_code", "goods_id", "sk", "resourcekey",
+    "ref_id", "ref_code", "ref_no", "reference_id", "invoice_id", "order_id", "returnurl",
+    "return_url", "callback_url", "sort_dir", "orderby", "pagesize", "perpage",
+]
+
+const SH_SIGNED_PREFIXES: [str; 5] = ["x-amz-", "x-goog-", "x-oss-", "x-cos-", "x-obs-"]
+const SH_SIGNED_STRONG: [str; 10] = [
+    "awsaccesskeyid", "googleaccessid", "signature", "x-signature", "hmac",
+    "key-pair-id", "x-auth-signature", "stripe_signature", "x-amz-signature", "x-goog-signature",
+]
+const SH_SIGNED_SAS: [str; 9] = ["sv", "se", "sp", "sr", "srt", "sparams", "ss", "sip", "spr"]
+const SH_SIGNED_EXPIRES: [str; 3] = ["expires", "expire", "exp"]
+
+fn sh_in_roster(xs: [str], k: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == k {
+            return true
+        }
+    }
+    false
+}
+
+/// True for keys that unambiguously mark a signed URL (provider signature,
+/// credential or key id). `sig`/`policy`/`lsig` are handled contextually.
+pub fn sh_key_is_signed_marker(k: str) -> bool {
+    if sh_starts_any(SH_SIGNED_PREFIXES, k) {
+        return true
+    }
+    sh_in_roster(SH_SIGNED_STRONG, k)
+}
+
+/// True when the URL itself is cryptographically signed (AWS SigV4, GCS,
+/// Azure SAS, CloudFront, Imgix, Cloudinary, Stripe, Discord CDN, Meta CDN,
+/// DocuSign, capability tokens with expiry). Cleaning such a URL would break
+/// it, so the engine only strips invisible characters.
+pub fn sh_signed_context(p: view UrlParts, segs: [QuerySeg]) -> bool {
+    let host: str = p.host
+    let path_lower: str = sh_ascii_lower(p.path)
+    if sh_find_from(path_lower, "s--", 0u64) is .Some(_) && sh_find_from(path_lower, "--", 0u64) is .Some(_) {
+        let cloud_ok: bool = sh_host_is_or_subdomain(host, "cloudinary.com") || path_lower.contains("/image/") || path_lower.contains("/video/") || path_lower.contains("/raw/")
+        if cloud_ok {
+            return true
+        }
+    }
+
+    let signed_marker: bool = false
+    let has_sig: bool = false
+    let has_policy: bool = false
+    let has_sas: bool = false
+    let has_expires: bool = false
+    let has_discord_ex: bool = false
+    let has_discord_is: bool = false
+    let has_discord_hm: bool = false
+    let has_meta_oh: bool = false
+    let has_meta_oe: bool = false
+    let imgix_s_hex: bool = false
+    let has_imgix_param: bool = false
+    let has_long_token: bool = false
+    let has_stripe_t: bool = false
+    let has_stripe_v1: bool = false
+    let has_docusign_marker: bool = false
+
+    for seg in segs {
+        let k: str = sh_ascii_lower(seg.key)
+        let v: str = seg.value
+        if sh_key_is_signed_marker(k) {
+            signed_marker = true
+        }
+        if k == "sig" || k == "lsig" {
+            has_sig = true
+        } else if k == "policy" {
+            has_policy = true
+        } else if sh_in_roster(SH_SIGNED_SAS, k) {
+            has_sas = true
+        } else if sh_in_roster(SH_SIGNED_EXPIRES, k) {
+            has_expires = true
+        } else if k == "ex" && v.len() >= 6u64 && sh_all_hex_value(v) {
+            has_discord_ex = true
+        } else if k == "is" && v.len() >= 6u64 && sh_all_hex_value(v) {
+            has_discord_is = true
+        } else if k == "hm" && v.len() >= 16u64 && sh_all_hex_value(v) {
+            has_discord_hm = true
+        } else if k == "oh" && v.len() >= 8u64 {
+            has_meta_oh = true
+        } else if k == "oe" && v.len() >= 6u64 && sh_all_hex_value(v) {
+            has_meta_oe = true
+        } else if k == "s" && v.len() >= 16u64 && v.len() <= 64u64 && sh_all_hex_value(v) {
+            imgix_s_hex = true
+        } else if k == "auto" || k == "fit" || k == "ixlib" || k == "dpr" || k == "w" || k == "h" || k == "fm" || k == "crop" || k == "q" {
+            has_imgix_param = true
+        } else if k == "token" && v.len() >= 16u64 {
+            has_long_token = true
+        } else if k == "t" && v.len() >= 8u64 && sh_all_digits_value(v) {
+            has_stripe_t = true
+        } else if k == "v1" && v.len() == 64u64 && sh_all_hex_value(v) {
+            has_stripe_v1 = true
+        } else if k == "ti" || k == "envelopeid" || k == "ds_rl" {
+            has_docusign_marker = true
+        }
+    }
+
+    if signed_marker {
+        return true
+    }
+    let is_imgix_host: bool = host == "imgix.net" || host.ends_with(".imgix.net")
+    if imgix_s_hex && (is_imgix_host || has_imgix_param) {
+        return true
+    }
+    if has_long_token && has_expires {
+        return true
+    }
+    if has_stripe_t && has_stripe_v1 {
+        return true
+    }
+    let is_docusign_host: bool = host == "docusign.net" || host.ends_with(".docusign.net") || host == "docusign.com" || host.ends_with(".docusign.com")
+    if is_docusign_host && has_docusign_marker {
+        return true
+    }
+    (has_sig && (has_sas || has_expires))
+        || (has_policy && (has_expires || has_sig))
+        || (has_sas && has_expires)
+        || (has_discord_ex && has_discord_is && has_discord_hm)
+        || (has_meta_oh && has_meta_oe)
+}
+
+fn sh_all_hex_value(v: str) -> bool {
+    for i in 0..v.len() {
+        if sh_hex_val(v.byte(i)) == 255u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn sh_all_digits_value(v: str) -> bool {
+    for i in 0..v.len() {
+        let b: u8 = v.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// True when the URL carries a state-changing action verb or single-use token.
+pub fn sh_has_action_query(segs: [QuerySeg]) -> bool {
+    for seg in segs {
+        let k: str = sh_ascii_lower(seg.key)
+        let v: str = sh_ascii_lower(seg.value)
+        if sh_in_roster(SH_ACTION_TOKENS, k) {
+            return true
+        }
+        if k == "action" || k == "do" || k == "op" || k == "cmd" || k == "task" || k == "mode" {
+            if sh_in_roster(SH_ACTION_VERBS, v) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// True when the URL is an authentication, OAuth, OIDC or SAML handshake.
+pub fn sh_auth_context(path_lower: str, segs: [QuerySeg]) -> bool {
+    if sh_has_action_query(segs) {
+        return true
+    }
+    let path_is_auth: bool = sh_path_has_auth_marker(path_lower)
+    let hits: u64 = 0u64
+    for seg in segs {
+        let k: str = sh_ascii_lower(seg.key)
+        if sh_in_roster(SH_IMMEDIATE_AUTH, k) {
+            return true
+        }
+        if sh_in_roster(SH_AUTH_CORE, k) {
+            hits += 1u64
+        }
+    }
+    (path_is_auth && hits >= 1u64) || hits >= 2u64
+}
+
+/// Layer 1a: security guardrail for one parameter key.
+pub fn sh_security_guardrail(ctx: view UrlCtx, k: str) -> Option<str> {
+    if sh_in_roster(SH_AUTH_ALWAYS, k) {
+        return .Some("authentication, capability, or security token parameter")
+    }
+    if k == "next" || k == "continue" || k == "return_to" || k == "redirect_to" {
+        return .Some("post-authentication or workflow continuation path")
+    }
+    if ctx.has_auth_context {
+        if sh_in_roster(SH_AUTH_CORE, k) || k == "action" || k == "do" || k == "op" || k == "cmd" || k == "task" {
+            return .Some("active OAuth/SSO or workflow handshake parameter")
+        }
+    }
+    .None
+}
+
+fn sh_looks_like_url_payload(value: str) -> bool {
+    if sh_starts_ignore_case(value, "http://") || sh_starts_ignore_case(value, "https://") || value.starts_with("//") {
+        return true
+    }
+    if sh_starts_ignore_case(value, "mailto:") || sh_starts_ignore_case(value, "javascript:") || sh_starts_ignore_case(value, "data:") {
+        return true
+    }
+    if sh_starts_ignore_case(value, "http%3A") || sh_starts_ignore_case(value, "https%3A") || value.starts_with("%2F%2F") {
+        return true
+    }
+    false
+}
+
+fn sh_is_version_like(value: str) -> bool {
+    if value.len() == 0u64 || value.len() > 24u64 {
+        return false
+    }
+    let all_num_dots: bool = true
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || b == 46u8) {
+            all_num_dots = false
+            break
+        }
+    }
+    if all_num_dots {
+        return true
+    }
+    if value.byte(0u64) == 118u8 || value.byte(0u64) == 86u8 {
+        if value.len() < 2u64 {
+            return false
+        }
+        for i in 1..value.len() {
+            let b: u8 = value.byte(i)
+            if !((b >= 48u8 && b <= 57u8) || b == 46u8) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn sh_is_media_timestamp(value: str) -> bool {
+    if value.len() == 0u64 || value.len() > 16u64 {
+        return false
+    }
+    let all_digits: bool = true
+    let has_digit: bool = false
+    let valid_chars: bool = true
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            has_digit = true
+        } else {
+            all_digits = false
+        }
+        let ok_digit: bool = (b >= 48u8 && b <= 57u8) || b == 104u8 || b == 109u8 || b == 115u8 || b == 72u8 || b == 77u8 || b == 83u8 || b == 58u8
+        if !ok_digit {
+            valid_chars = false
+        }
+    }
+    if all_digits && has_digit {
+        return true
+    }
+    has_digit && valid_chars
+}
+
+fn sh_is_git_or_version_ref(value: str) -> bool {
+    let t: str = value.trim()
+    if sh_eq_ignore_case(t, "main") || sh_eq_ignore_case(t, "master") || sh_eq_ignore_case(t, "develop") || sh_eq_ignore_case(t, "trunk") || sh_eq_ignore_case(t, "head") {
+        return true
+    }
+    sh_is_version_like(t)
+}
+
+fn sh_is_code_repo_context(ctx: view UrlCtx) -> bool {
+    if ctx.has_userinfo || ctx.has_path_confusion {
+        return false
+    }
+    if sh_host_is_or_subdomain(ctx.host, "github.com")
+        || sh_host_is_or_subdomain(ctx.host, "gitlab.com")
+        || sh_host_is_or_subdomain(ctx.host, "bitbucket.org")
+        || sh_host_is_or_subdomain(ctx.host, "codeberg.org")
+        || sh_host_is_or_subdomain(ctx.host, "gitea.io") {
+        return true
+    }
+    let pl: str = sh_ascii_lower(ctx.path)
+    pl.contains("/blob/") || pl.contains("/tree/") || pl.contains("/raw/") || pl.contains("/commit/") || pl.contains("/compare/")
+}
+
+/// Layer 1b: workflow & capability invariants that must never be stripped.
+pub fn sh_workflow_guardrail(ctx: view UrlCtx, k: str, value: str, strong: bool, tracking_root: f32) -> Option<str> {
+    let path_lower: str = sh_ascii_lower(ctx.path)
+    // Email opt-out & preference-center tokens.
+    if sh_path_is_optout(path_lower) {
+        if k == "email" || k == "e" || k == "user_email" || k == "subscriber_email" || k == "mkt_tok" || k == "tok" || k == "token" || k == "id" || k == "u" || k == "c" || k == "mid" || k == "cid" || k == "list_id" {
+            return .Some("email opt-out or preference-center verification parameter")
+        }
+    }
+    let has_brackets: bool = sh_find_from(k, "[", 0u64) is .Some(_) && sh_find_from(k, "]", 0u64) is .Some(_)
+    let starts_underscore: bool = k.len() > 0u64 && k.byte(0u64) == 95u8
+    // Transactional checkout/account forms.
+    if ctx.is_transactional_path {
+        if k == "email" || k == "user_email" || k == "account_email" || k == "mail" || k == "discount" || k == "coupon" || k == "promo_code" {
+            return .Some("transactional checkout or account form field")
+        }
+        if !starts_underscore && has_brackets && !strong {
+            return .Some("transactional checkout or account form field")
+        }
+    }
+    // Structured HTML form / API filter arrays.
+    if !starts_underscore && has_brackets && !strong {
+        return .Some("structured form or API filter array parameter")
+    }
+    // Compact JWT/JWS bearer credentials.
+    if !strong && sh_is_three_part_jwt(value) {
+        return .Some("JWT/JWS bearer capability credential")
+    }
+    // Non-tracking URL/script/data carriers that were not unwrapped.
+    let excluded: bool = k == "ref_url" || k == "utparam-url" || k == "dd_referrer" || k == "top_gallery_url" || sh_find_from(k, "referrer", 0u64) is .Some(_) || sh_find_from(k, "referer", 0u64) is .Some(_)
+    if !strong && tracking_root < 0.35 && !excluded && sh_looks_like_url_payload(value) {
+        return .Some("URL or scheme-guarded destination carrier")
+    }
+    .None
+}
+
+/// Layer 1c: functional state keys (search, pagination, filters, variants,
+/// media identifiers) that the classifier must always preserve.
+pub fn sh_functional_guardrail(ctx: view UrlCtx, k: str, value: str) -> Option<str> {
+    if sh_in_roster(SH_CORE_FUNCTIONAL, k) {
+        return .Some("core functional state or resource-selector key")
+    }
+    if (k == "keyword" || k == "keywords") && !ctx.is_item_detail_path {
+        return .Some("search keyword query parameter")
+    }
+    if ctx.is_item_detail_path {
+        if k == "th" || k == "psc" || k == "sku_id" || k == "var" || k == "variant" || k == "size" || k == "color" {
+            return .Some("product variant selector")
+        }
+    }
+    if k == "v" {
+        let trusted_video_host: bool = !ctx.has_userinfo && !ctx.has_path_confusion && (sh_host_is_or_subdomain(ctx.host, "youtube.com") || sh_host_is_or_subdomain(ctx.host, "youtu.be") || sh_host_is_or_subdomain(ctx.host, "youtube-nocookie.com"))
+        let path_lower: str = sh_ascii_lower(ctx.path)
+        let has_video_path: bool = path_lower.contains("/watch") || path_lower.contains("/embed") || path_lower.contains("/video")
+        if has_video_path || trusted_video_host || sh_is_version_like(value) {
+            return .Some("video identifier or version selector")
+        }
+    }
+    if k == "t" && sh_is_media_timestamp(value) {
+        return .Some("media playback timestamp offset")
+    }
+    if k == "ref" && (sh_is_code_repo_context(ctx) || sh_is_git_or_version_ref(value)) {
+        return .Some("code repository branch/tag or version reference")
+    }
+    if k == "s" {
+        let all_digits: bool = value.len() > 0u64 && value.len() <= 3u64
+        if all_digits {
+            for i in 0..value.len() {
+                let b: u8 = value.byte(i)
+                if b < 48u8 || b > 57u8 {
+                    all_digits = false
+                    break
+                }
+            }
+        }
+        let is_short_numeric_share: bool = all_digits && ctx.path_has_terminal_id && ctx.total_query_params >= 2u64
+        if !is_short_numeric_share {
+            return .Some("search query or non-tracking state parameter")
+        }
+    }
+    .None
+}

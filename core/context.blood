@@ -1,0 +1,216 @@
+/// URL context heuristics shared by guardrails, priors and the classifier.
+namespace shuddhi
+
+fn sh_all_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn sh_alnum_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn sh_has_digit(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn sh_has_hex_letter(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a path segment looks like an opaque resource identifier
+/// (numeric ID, hex hash, UUID, YouTube-style video ID, slug-with-ID).
+pub fn sh_segment_is_terminal_id(seg: str) -> bool {
+    let n: u64 = seg.len()
+    if n < 6u64 || n > 96u64 {
+        return false
+    }
+    if sh_all_digits(seg) {
+        return true
+    }
+    let alnum: u64 = sh_alnum_len(seg)
+    if alnum * 10u64 < n * 8u64 {
+        return false
+    }
+    if n >= 8u64 && sh_has_digit(seg) && (sh_all_digits(seg) || sh_has_hex_letter(seg) || n >= 11u64) {
+        // Mixed alphanumeric identifiers (e.g. `dQw4w9WgXcQ`, `1a2b3c4d5e`, `B08N5WRWNW`).
+        let transitions: u64 = 0u64
+        let prev_digit: bool = false
+        for i in 0..n {
+            let b: u8 = seg.byte(i)
+            let d: bool = b >= 48u8 && b <= 57u8
+            let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            if (d != prev_digit) && (d || alpha) {
+                transitions += 1u64
+            }
+            prev_digit = d
+        }
+        return transitions >= 2u64
+    }
+    // A trailing numeric suffix after a separator (`product-123456`, `item_98765`).
+    let i: u64 = n
+    while i > 0u64 {
+        let b: u8 = seg.byte(i - 1u64)
+        if b >= 48u8 && b <= 57u8 {
+            i -= 1u64
+        } else {
+            break
+        }
+    }
+    let digits: u64 = n - i
+    digits >= 5u64 && i > 0u64
+}
+
+/// True when any path segment looks like a resource identifier.
+pub fn sh_path_has_terminal_id(path_lower: str) -> bool {
+    let segs: Vec<str> = path_lower.split("/")
+    for seg in segs {
+        if seg.len() == 0u64 {
+            continue
+        }
+        if sh_segment_is_terminal_id(seg) {
+            return true
+        }
+    }
+    false
+}
+
+/// Canonical item-detail path shapes across large storefronts.
+pub fn sh_is_item_detail_path(path_lower: str) -> bool {
+    path_lower.contains("/dp/")
+        || path_lower.contains("/gp/product/")
+        || path_lower.contains("/gp/aw/d/")
+        || path_lower.contains("/itm/")
+        || path_lower.contains("/item/")
+        || path_lower.contains("/items/")
+        || path_lower.contains("/product/")
+        || path_lower.contains("/products/")
+        || path_lower.contains("/goods.html")
+        || path_lower.contains("/listing/")
+        || path_lower.contains("/sku/")
+        || path_lower.contains("/offer/")
+        || path_lower.contains("/watch")
+        || path_lower.contains("/status/")
+        || path_lower.contains("/p/")
+        || path_lower.contains("/video/")
+        || path_lower.contains("/reel/")
+        || path_lower.contains("/shorts/")
+}
+
+/// Path confusion: an embedded scheme or `//` inside the path is a classic
+/// `@`-style host spoofing signal.
+pub fn sh_path_has_confusion(path_lower: str) -> bool {
+    path_lower.contains("//") || path_lower.contains("http:") || path_lower.contains("https:") || path_lower.contains("%2f%2f")
+}
+
+/// True for state-mutating or account flows where parameters are preserved
+/// conservatively.
+pub fn sh_path_is_transactional(path_lower: str) -> bool {
+    path_lower.contains("/cart")
+        || path_lower.contains("/checkout")
+        || path_lower.contains("/signup")
+        || path_lower.contains("/register")
+        || path_lower.contains("/account")
+        || path_lower.contains("/billing")
+        || path_lower.contains("/invite")
+        || path_lower.contains("/subscription")
+        || path_lower.contains("/delete-account")
+        || path_lower.contains("/order")
+        || path_lower.contains("/payment")
+        || path_lower.contains("/purchase")
+        || path_lower.contains("/unsubscribe")
+        || path_lower.contains("/opt-out")
+        || path_lower.contains("/optout")
+        || path_lower.contains("/opt_out")
+        || path_lower.contains("/preferences")
+}
+
+/// True for email unsubscribe / preference-center endpoints.
+pub fn sh_path_is_optout(path_lower: str) -> bool {
+    path_lower.contains("/unsubscribe")
+        || path_lower.contains("/opt-out")
+        || path_lower.contains("/optout")
+        || path_lower.contains("/opt_out")
+        || path_lower.contains("/preferences")
+        || path_lower.contains("/manage-preferences")
+        || path_lower.contains("/email-preferences")
+}
+
+/// True when the path contains an authentication / OAuth / SSO marker.
+pub fn sh_path_has_auth_marker(path_lower: str) -> bool {
+    path_lower.contains("/oauth")
+        || path_lower.contains("/oidc")
+        || path_lower.contains("/authorize")
+        || path_lower.contains("/auth")
+        || path_lower.contains("/login")
+        || path_lower.contains("/signin")
+        || path_lower.contains("/logout")
+        || path_lower.contains("/signout")
+        || path_lower.contains("/sign-out")
+        || path_lower.contains("/log-out")
+        || path_lower.contains("/magic-login")
+        || path_lower.contains("/sso")
+        || path_lower.contains("/saml")
+        || path_lower.contains("/callback")
+        || path_lower.contains("/token")
+        || path_lower.contains("/verify")
+        || path_lower.contains("/confirm")
+        || path_lower.contains("/confirm-email")
+        || path_lower.contains("/activate")
+        || path_lower.contains("/deactivate")
+        || path_lower.contains("/accept-invite")
+        || path_lower.contains("/reset-password")
+        || path_lower.contains("/session")
+}
+
+/// Builds the shared URL context. `signed` and `auth_ctx` are computed by the
+/// guardrail layer beforehand.
+pub fn sh_build_ctx(p: view UrlParts, segs: [QuerySeg], signed: bool, auth_ctx: bool) -> UrlCtx {
+    let path_lower: str = sh_ascii_lower(p.path)
+    let terminal_id: bool = sh_path_has_terminal_id(path_lower)
+    let item_detail: bool = sh_is_item_detail_path(path_lower)
+    let transactional: bool = sh_path_is_transactional(path_lower) || sh_path_has_auth_marker(path_lower) || sh_path_is_optout(path_lower)
+    UrlCtx {
+        host: p.host.clone()
+        path: p.path.clone()
+        has_userinfo: p.userinfo.len() > 0u64
+        has_path_confusion: sh_path_has_confusion(path_lower)
+        has_auth_context: auth_ctx
+        has_signed_context: signed
+        is_transactional_path: transactional
+        is_item_detail_path: item_detail
+        is_canonical_entity_path: terminal_id || item_detail
+        path_has_terminal_id: terminal_id
+        total_query_params: segs.len()
+        known_tracking_siblings: 0u64
+        active_stems: ""
+        shared_prefix_cohort_max: 0u64
+    }
+}

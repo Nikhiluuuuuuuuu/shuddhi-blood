@@ -1,0 +1,1034 @@
+/// Layer 3 feature extraction: Shannon entropy, value signatures, key
+/// morphology, the 18-feature stack vector and the calibrated logistic scorer.
+///
+/// This is a faithful Blood port of the upstream Shuddhi classifier: the same
+/// feature definitions, the same logistic weights and the same second-order
+/// interaction terms that separate overloaded keys (`t`, `si`, `s`, `ref`)
+/// without breaking signed or functional URLs.
+namespace shuddhi
+
+/// Distribution metrics for one parameter value.
+pub struct EntropyMetrics {
+    pub length: u64
+    pub shannon: f32
+    pub normalized: f32
+    pub total_bits: f32
+    pub transition_rate: f32
+    pub digit_ratio: f32
+    pub upper_ratio: f32
+    pub symbol_ratio: f32
+}
+
+/// Structural signature signals extracted from a parameter value.
+pub struct ValueSig {
+    pub is_known_click_envelope: bool
+    pub is_uuid: bool
+    pub is_long_hex: bool
+    pub is_dense_opaque_blob: bool
+    pub is_compact_mixed_id: bool
+    pub is_long_numeric_id: bool
+    pub is_unix_epoch_timestamp: bool
+    pub is_telemetry_tuple: bool
+    pub is_email_or_pii_leak: bool
+    pub is_boolean_or_unit_flag: bool
+    pub is_clean_small_integer: bool
+    pub is_clean_short_word: bool
+}
+
+/// Morphological decomposition signals extracted from a query parameter key.
+pub struct KeyMorph {
+    pub key_len: u64
+    pub token_count: u64
+    pub tracking_root_score: f32
+    pub functional_root_score: f32
+    pub has_strong_tracking_grammar: bool
+    pub is_underscore_private: bool
+    pub is_id_or_event_key: bool
+    pub is_cryptic_short_flag: bool
+    pub is_consonant_acronym: bool
+    pub stem3: str
+    pub is_ambiguous_carrier_key: bool
+}
+
+// ---------------------------------------------------------------------------
+// Entropy
+// ---------------------------------------------------------------------------
+
+fn sh_byte_class(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 {
+        0u8
+    } else if b >= 65u8 && b <= 90u8 {
+        1u8
+    } else if b >= 48u8 && b <= 57u8 {
+        2u8
+    } else {
+        3u8
+    }
+}
+
+/// Exact Shannon entropy, character-class transition rate and class ratios.
+pub fn sh_entropy(s: str) -> EntropyMetrics {
+    let len: u64 = s.len()
+    if len == 0u64 {
+        return EntropyMetrics {
+            length: 0u64, shannon: 0.0, normalized: 0.0, total_bits: 0.0,
+            transition_rate: 0.0, digit_ratio: 0.0, upper_ratio: 0.0, symbol_ratio: 0.0
+        }
+    }
+    let counts: [u32; 256] = [0u32; 256]
+    let digits: u64 = 0u64
+    let uppers: u64 = 0u64
+    let symbols: u64 = 0u64
+    let transitions: u64 = 0u64
+    let prev: u8 = 9u8
+    for i in 0..len {
+        let b: u8 = s.byte(i)
+        let bi: u64 = b.to_u64()
+        counts[bi] = counts[bi] + 1u32
+        let cls: u8 = sh_byte_class(b)
+        if cls == 2u8 {
+            digits += 1u64
+        } else if cls == 1u8 {
+            uppers += 1u64
+        } else if cls == 3u8 {
+            symbols += 1u64
+        }
+        if prev != 9u8 && prev != cls {
+            transitions += 1u64
+        }
+        prev = cls
+    }
+    let n: f32 = len.to_f32()
+    let shannon: f32 = 0.0
+    let distinct: u64 = 0u64
+    for i in 0..256u64 {
+        let c: u32 = counts[i]
+        if c > 0u32 {
+            distinct += 1u64
+            let p: f32 = c.to_f32() / n
+            shannon += -p * std.f32.log2(p)
+        }
+    }
+    let max_entropy: f32 = if distinct > 1u64 { std.f32.log2(distinct.to_f32()) } else { 1.0 }
+    let normalized: f32 = if max_entropy > 0.0 { std.f32.clamp(shannon / max_entropy, 0.0, 1.0) } else { 0.0 }
+    let transition_rate: f32 = if len > 1u64 { transitions.to_f32() / (len - 1u64).to_f32() } else { 0.0 }
+    EntropyMetrics {
+        length: len
+        shannon
+        normalized
+        total_bits: shannon * n
+        transition_rate
+        digit_ratio: digits.to_f32() / n
+        upper_ratio: uppers.to_f32() / n
+        symbol_ratio: symbols.to_f32() / n
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value signatures
+// ---------------------------------------------------------------------------
+
+fn sh_is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+fn sh_is_b64url(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 || b == 61u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// True for a 3-segment RFC 7519 compact JWT (`header.payload.signature`).
+pub fn sh_is_three_part_jwt(v: str) -> bool {
+    if !v.starts_with("eyJ") || v.len() < 20u64 {
+        return false
+    }
+    let parts: Vec<str> = v.split(".")
+    if parts.len() != 3u64 {
+        return false
+    }
+    let header: str = parts[0]
+    let payload: str = parts[1]
+    let sig: str = parts[2]
+    header.len() > 0u64 && payload.len() > 0u64 && sh_is_b64url(header) && sh_is_b64url(payload) && (sig.len() == 0u64 || sh_is_b64url(sig))
+}
+
+fn sh_check_uuid(s: str) -> bool {
+    if s.len() != 36u64 {
+        return false
+    }
+    for i in 0..36u64 {
+        let b: u8 = s.byte(i)
+        let is_dash_pos: bool = i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64
+        if is_dash_pos {
+            if b != 45u8 {
+                return false
+            }
+        } else if !sh_is_hex_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+fn sh_check_email_like(s: str) -> bool {
+    if s.len() < 5u64 || s.len() > 128u64 {
+        return false
+    }
+    if sh_find_from(s, " ", 0u64) is .Some(_) {
+        return false
+    }
+    if sh_find_from(s, "@", 0u64) is .Some(at) {
+        let local: str = s[0u64..at]
+        let domain: str = s[at + 1u64..s.len()]
+        if local.len() == 0u64 || domain.len() == 0u64 {
+            return false
+        }
+        if domain.byte(0u64) == 46u8 || domain.byte(domain.len() - 1u64) == 46u8 {
+            return false
+        }
+        return sh_find_from(domain, ".", 0u64) is .Some(_)
+    }
+    false
+}
+
+fn sh_check_unix_timestamp(s: str) -> bool {
+    if !(s.len() == 10u64 || s.len() == 13u64) {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    let n: u64 = std.num.parse_u64(s) ?? 0u64
+    (n >= 1_400_000_000u64 && n <= 2_200_000_000u64) || (n >= 1_400_000_000_000u64 && n <= 2_200_000_000_000u64)
+}
+
+fn sh_check_telemetry_tuple(s: str) -> bool {
+    if s.len() < 7u64 || s.len() > 160u64 || sh_find_from(s, " ", 0u64) is .Some(_) {
+        return false
+    }
+    let dot_parts: Vec<str> = s.split(".")
+    let has_dot_quad: bool = dot_parts.len() >= 4u64
+    if has_dot_quad {
+        let any_digit: bool = false
+        for i in 0..s.len() {
+            let b: u8 = s.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                any_digit = true
+            }
+        }
+        has_dot_quad = any_digit
+    }
+    let comma_parts: Vec<str> = s.split(",")
+    let has_comma_triple: bool = comma_parts.len() >= 3u64
+    let has_at_tag: bool = sh_find_from(s, "@", 0u64) is .Some(_) && !sh_check_email_like(s)
+
+    let dash_parts: Vec<str> = s.split("-")
+    let all_numeric_dash: bool = dash_parts.len() >= 4u64
+    if all_numeric_dash {
+        for part in dash_parts {
+            if part.len() == 0u64 {
+                all_numeric_dash = false
+                break
+            }
+            for i in 0..part.len() {
+                let b: u8 = part.byte(i)
+                if b < 48u8 || b > 57u8 {
+                    all_numeric_dash = false
+                    break
+                }
+            }
+            if !all_numeric_dash {
+                break
+            }
+        }
+    }
+    has_dot_quad || has_comma_triple || has_at_tag || all_numeric_dash
+}
+
+fn sh_is_media_duration(s: str) -> bool {
+    if s.len() < 2u64 {
+        return false
+    }
+    let last: u8 = s.byte(s.len() - 1u64)
+    if last != 115u8 && last != 83u8 {
+        return false
+    }
+    for i in 0..s.len() - 1u64 {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || b == 104u8 || b == 109u8 || b == 72u8 || b == 77u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn sh_count_class_transitions(s: str) -> u64 {
+    let transitions: u64 = 0u64
+    let prev: u8 = 9u8
+    for i in 0..s.len() {
+        let cls: u8 = sh_byte_class(s.byte(i))
+        if prev != 9u8 && prev != cls {
+            transitions += 1u64
+        }
+        prev = cls
+    }
+    transitions
+}
+
+/// Classifies the structural encoding/format of a parameter value.
+pub fn sh_value_sig(value: str, shannon: f32) -> ValueSig {
+    let len: u64 = value.len()
+    let first: str = if len == 0u64 { "" } else { value[0u64..len] }
+
+    let is_known_click_envelope: bool = value.starts_with("IwAR")
+        || value.starts_with("IwZX")
+        || value.starts_with("Cj0K")
+        || value.starts_with("CjwK")
+        || value.starts_with("EAIaIQ")
+        || value.starts_with("PAQ")
+        || value.starts_with("ACoA")
+        || value.starts_with("0AAAA")
+        || value.starts_with("AfmBO")
+        || value.starts_with("urn:li:")
+        || value.starts_with("v1:")
+        || (value.starts_with("eyJ") && !sh_is_three_part_jwt(value))
+        || value.starts_with("H4sI")
+        || value.starts_with("enc:")
+
+    let is_uuid: bool = sh_check_uuid(value)
+
+    let is_long_hex: bool = len >= 16u64 && len <= 128u64
+    if is_long_hex {
+        for i in 0..len {
+            if !sh_is_hex_digit(value.byte(i)) {
+                is_long_hex = false
+                break
+            }
+        }
+    }
+    let is_long_numeric_id: bool = len >= 14u64 && len <= 24u64
+    if is_long_numeric_id {
+        for i in 0..len {
+            let b: u8 = value.byte(i)
+            if b < 48u8 || b > 57u8 {
+                is_long_numeric_id = false
+                break
+            }
+        }
+    }
+    let is_unix_epoch_timestamp: bool = sh_check_unix_timestamp(value)
+
+    let is_clean_small_integer: bool = len >= 1u64 && len <= 7u64
+    if is_clean_small_integer {
+        for i in 0..len {
+            let b: u8 = value.byte(i)
+            if b < 48u8 || b > 57u8 {
+                is_clean_small_integer = false
+                break
+            }
+        }
+    }
+
+    let is_clean_short_word: bool = len >= 1u64 && len <= 16u64 && !is_long_hex
+    if is_clean_short_word {
+        for i in 0..len {
+            let b: u8 = value.byte(i)
+            let ok: bool = (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+            if !ok {
+                is_clean_short_word = false
+                break
+            }
+        }
+    }
+
+    let mixed_b64: bool = true
+    let has_upper: bool = false
+    let has_lower: bool = false
+    let has_digit: bool = false
+    let has_space: bool = false
+    for i in 0..len {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 61u8 || b == 43u8 || b == 47u8
+        if !ok {
+            mixed_b64 = false
+        }
+        if b >= 65u8 && b <= 90u8 {
+            has_upper = true
+        } else if b >= 97u8 && b <= 122u8 {
+            has_lower = true
+        } else if b >= 48u8 && b <= 57u8 {
+            has_digit = true
+        }
+        if b == 32u8 {
+            has_space = true
+        }
+    }
+    let is_dense_opaque_blob: bool = len >= 12u64 && mixed_b64 && shannon >= 3.25
+        && ((has_upper && has_lower) || (has_digit && (has_upper || has_lower)))
+        && !has_space
+
+    let compact_charset_ok: bool = {
+        let ok: bool = true
+        for i in 0..len {
+            let b: u8 = value.byte(i)
+            let good: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+            if !good {
+                ok = false
+                break
+            }
+        }
+        ok
+    }
+    let is_compact_mixed_id: bool = len >= 6u64 && len <= 11u64 && compact_charset_ok && !sh_is_media_duration(value)
+        && ((has_upper && has_lower && has_digit)
+            || ((has_upper || has_lower) && has_digit && sh_count_class_transitions(value) >= 2u64 && shannon >= 2.2))
+
+    let is_telemetry_tuple: bool = sh_check_telemetry_tuple(value)
+    let is_email_or_pii_leak: bool = sh_check_email_like(value) || (sh_find_from(value, "%40", 0u64) is .Some(_))
+
+    let lower: str = sh_ascii_lower(value)
+    let is_boolean_or_unit_flag: bool = lower == "0" || lower == "1" || lower == "true" || lower == "false" || lower == "yes" || lower == "no" || lower == "on" || lower == "off"
+
+    let _ = first
+    ValueSig {
+        is_known_click_envelope
+        is_uuid
+        is_long_hex
+        is_dense_opaque_blob
+        is_compact_mixed_id
+        is_long_numeric_id
+        is_unix_epoch_timestamp
+        is_telemetry_tuple
+        is_email_or_pii_leak
+        is_boolean_or_unit_flag
+        is_clean_small_integer
+        is_clean_short_word
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key morphology
+// ---------------------------------------------------------------------------
+
+const SH_TRACKING_PREFIXES: [str; 37] = [
+    "utm_", "mtm_", "pk_", "piwik_", "matomo_", "itm_", "hsa_", "wt_", "at_", "vero_",
+    "oly_", "mc_", "_hs", "hs", "ga_", "_ga", "_gl", "_kx", "gcl", "gad_",
+    "fb_", "li_fat", "tt_", "sc_", "wicked", "irclick", "trk", "mkt_", "ck_subscriber", "pf_rd_",
+    "pd_rd_", "guce_", "spm", "algo_", "pdp_", "utparam", "ref_",
+]
+
+const SH_TRACKING_EXACT: [str; 63] = [
+    "s_cid", "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "ttclid", "twclid", "yclid",
+    "sclid", "gclsrc", "srsltid", "igshid", "igsh", "mkt_tok", "hsctatracking", "__hsfp",
+    "__hssc", "__hstc", "_hsenc", "_hsmi", "_kx", "mc_cid", "mc_eid", "epik", "sccid",
+    "li_fat_id", "lipi", "trackingid", "rcm", "rdt", "wickedid", "irclickid", "s_kwcid",
+    "ef_id", "cmpid", "icid", "ncid", "ocid", "sc_cid", "oly_anon_id", "oly_enc_id",
+    "vero_id", "vero_conv", "rb_clickid", "vgo_ee", "ml_subscriber", "ml_subscriber_hash",
+    "ymclid", "_openstat", "__s", "qid", "sprefix", "crid", "dib", "dib_tag", "ref_",
+    "ref_src", "ref_url", "ref_noscript", "curpageloguid", "pcampaignid",
+]
+
+fn sh_in_list(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn sh_starts_any(xs: [str], s: str) -> bool {
+    for i in 0..xs.len() {
+        if s.starts_with(xs[i]) {
+            return true
+        }
+    }
+    false
+}
+
+fn sh_token_in_set(tok: str, set_id: u8) -> bool {
+    if set_id == 0u8 {
+        // log/telemetry roots
+        return tok == "log" || tok == "trace" || tok == "diag" || tok == "telemetry" || tok == "beacon" || tok == "pvid" || tok == "utparam" || tok == "npi"
+    }
+    if set_id == 1u8 {
+        // identifier suffixes
+        return tok == "uid" || tok == "id" || tok == "sid" || tok == "cid" || tok == "rid" || tok == "uuid" || tok == "key" || tok == "token" || tok == "url" || tok == "eid" || tok == "code" || tok == "evt" || tok == "parms"
+    }
+    if set_id == 2u8 {
+        // marketing compound roots
+        return tok == "click" || tok == "track" || tok == "trk" || tok == "campaign" || tok == "camp" || tok == "aff" || tok == "affiliate" || tok == "partner" || tok == "ad" || tok == "adgroup" || tok == "adset" || tok == "creative" || tok == "session" || tok == "visitor" || tok == "subscriber" || tok == "email" || tok == "share" || tok == "sharer" || tok == "ref" || tok == "promo" || tok == "mc" || tok == "fb" || tok == "ig" || tok == "ga" || tok == "tt" || tok == "li" || tok == "sc" || tok == "cmp" || tok == "ef" || tok == "srslt" || tok == "wicked" || tok == "ir" || tok == "rb" || tok == "mk" || tok == "branch"
+    }
+    if set_id == 3u8 {
+        // provenance roots
+        return tok == "partner" || tok == "aff" || tok == "affiliate" || tok == "sponsor" || tok == "promo" || tok == "campaign" || tok == "camp" || tok == "sharer" || tok == "sender" || tok == "webapp" || tok == "referral" || tok == "sub" || tok == "pub" || tok == "via" || tok == "is" || tok == "tried" || tok == "mk" || tok == "trk" || tok == "custom" || tok == "tool"
+    }
+    if set_id == 4u8 {
+        // telemetry targets
+        return tok == "id" || tok == "uid" || tok == "sid" || tok == "cid" || tok == "rid" || tok == "aid" || tok == "code" || tok == "token" || tok == "device" || tok == "webapp" || tok == "redirect" || tok == "evt" || tok == "parms"
+    }
+    if set_id == 5u8 {
+        // range qualifiers
+        return tok == "date" || tok == "time" || tok == "price" || tok == "year" || tok == "month" || tok == "day" || tok == "page"
+    }
+    // client context qualifiers
+    tok == "is" || tok == "webapp" || tok == "app" || tok == "device" || tok == "sender" || tok == "email" || tok == "mail" || tok == "share" || tok == "social"
+}
+
+fn sh_is_glued_marketing_suffix(stem: str) -> bool {
+    stem == "camp" || stem == "custom" || stem == "tool" || stem == "site" || stem == "sub" || stem == "pub" || stem == "aff" || stem == "partner" || stem == "track" || stem == "click" || stem == "share" || stem == "promo" || stem == "ref" || stem == "log" || stem == "trace" || stem == "session" || stem == "visitor" || stem == "client" || stem == "user" || stem == "mk"
+}
+
+fn sh_emit_token(raw: str, mut out: Vec<str>) {
+    let low: str = sh_ascii_lower(raw)
+    if low.len() >= 5u64 {
+        let all_alpha: bool = true
+        for i in 0..low.len() {
+            let b: u8 = low.byte(i)
+            if !((b >= 97u8 && b <= 122u8)) {
+                all_alpha = false
+                break
+            }
+        }
+        if all_alpha {
+            if low.starts_with("trk") && low.len() > 3u64 {
+                let rest: str = low[3u64..low.len()]
+                if rest == "parms" || rest == "params" || rest == "id" || rest == "src" || rest == "cid" {
+                    out.push(raw[0u64..3u64].clone())
+                    out.push(raw[3u64..raw.len()].clone())
+                    return
+                }
+            }
+            if low.starts_with("mk") && low.len() > 2u64 {
+                let rest: str = low[2u64..low.len()]
+                if rest == "cid" || rest == "rid" || rest == "evt" || rest == "id" || rest == "sid" {
+                    out.push(raw[0u64..2u64].clone())
+                    out.push(raw[2u64..raw.len()].clone())
+                    return
+                }
+            }
+            if low.ends_with("counter") && low.len() > 9u64 {
+                let split_at: u64 = raw.len() - 7u64
+                let stem: str = low[0u64..split_at]
+                if !(stem == "en" || stem == "re" || stem == "dis" || stem == "over" || stem == "under" || stem == "sub") {
+                    out.push(raw[0u64..split_at].clone())
+                    out.push(raw[split_at..raw.len()].clone())
+                    return
+                }
+            }
+            let suffixes: [str; 6] = ["uid", "sid", "cid", "evt", "code", "id"]
+            for sfx in suffixes {
+                if low.ends_with(sfx) && low.len() > sfx.len() {
+                    let split_at: u64 = raw.len() - sfx.len()
+                    let stem: str = low[0u64..split_at]
+                    if sh_is_glued_marketing_suffix(stem) {
+                        out.push(raw[0u64..split_at].clone())
+                        out.push(raw[split_at..raw.len()].clone())
+                        return
+                    }
+                }
+            }
+        }
+    }
+    out.push(low)
+}
+
+/// Zero-heavy tokenizer: splits keys on `_ - . [ ] :` and camelCase boundaries,
+/// and decomposes glued attribution morphemes (`trkparms`, `campid`, ...).
+pub fn sh_key_tokens(key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let prev_was_lower: bool = false
+    for idx in 0..key.len() {
+        let b: u8 = key.byte(idx)
+        let delim: bool = b == 95u8 || b == 45u8 || b == 46u8 || b == 91u8 || b == 93u8 || b == 58u8
+        if delim {
+            if idx > start {
+                sh_emit_token(key[start..idx], mut out)
+            }
+            start = idx + 1u64
+            prev_was_lower = false
+            continue
+        }
+        if b >= 65u8 && b <= 90u8 && prev_was_lower && idx > start {
+            sh_emit_token(key[start..idx], mut out)
+            start = idx
+        }
+        prev_was_lower = b >= 97u8 && b <= 122u8
+    }
+    if start < key.len() {
+        sh_emit_token(key[start..key.len()], mut out)
+    }
+    out
+}
+
+fn sh_tracking_token_weight(tok: str) -> f32 {
+    match tok {
+        "utm" | "mtm" | "clid" | "clickid" | "gclid" | "fbclid" | "msclkid" | "ttclid" | "twclid" | "yclid" | "dclid" | "gbraid" | "wbraid" | "srsltid" | "igshid" | "igsh" | "hsctatracking" | "trk" | "track" | "tracking" => 0.90,
+        "campaign" | "camp" | "medium" | "attribution" | "attr" | "pixel" | "beacon" | "impression" | "imp" | "sharer" | "sender" | "webapp" | "affiliate" | "aff" | "referrer" | "referer" | "referral" | "via" | "subid" | "pubid" | "partner" | "subscriber" | "mkt" | "tok" | "cmpid" | "icid" | "ncid" | "ocid" | "eid" | "spm" | "pvid" | "log" | "telemetry" => 0.65,
+        "device" | "redirect" | "entrypoint" | "surface" | "channel" | "counter" => 0.50,
+        "source" | "src" | "content" | "term" | "promo" | "sponsor" | "context" | "adid" | "adgroup" | "adset" | "creative" | "placement" | "click" | "share" | "si" | "ref" | "cid" | "fb" | "ig" | "ga" | "gad" | "gclsrc" | "rcm" | "rdt" | "lipi" => 0.35,
+        "session" | "sess" | "visitor" | "vid" | "uid" | "sid" => 0.25,
+        _ => 0.0,
+    }
+}
+
+fn sh_functional_token_weight(tok: str) -> f32 {
+    match tok {
+        "query" | "search" | "keyword" | "keywords" | "page" | "limit" | "offset" | "cursor" | "sort" | "order" | "filter" | "facet" | "category" | "lang" | "locale" | "currency" | "format" | "theme" | "view" | "mode" | "tab" | "step" | "download" | "version" | "ver" | "variant" | "sku" | "verbose" | "pretty" | "compact" | "minimal" | "detail" | "details" | "summary" | "expand" | "include" | "fields" | "recursive" | "depth" | "strict" | "async" | "sync" | "callback" | "raw" | "debug" | "empty" | "quiet" | "coupon" | "voucher" => 0.85,
+        "var" => 0.65,
+        "width" | "height" | "zoom" | "lat" | "lon" | "lng" | "date" | "time" | "start" | "end" | "since" | "until" | "file" | "doc" | "item" | "post" | "article" | "room" | "channel" | "thread" | "comment" | "reply" | "price" | "min" | "max" | "size" | "color" | "tag" | "type" | "status" | "option" | "edition" | "host" | "cluster" | "namespace" | "instance" | "region" | "orgid" | "dashboard" | "panel" | "datasource" | "expire" | "expires" => 0.55,
+        _ => 0.0,
+    }
+}
+
+fn sh_max_consonant_run(s: str) -> u64 {
+    let best: u64 = 0u64
+    let cur: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let vowel: bool = b == 97u8 || b == 101u8 || b == 105u8 || b == 111u8 || b == 117u8 || b == 121u8
+        if b >= 97u8 && b <= 122u8 && !vowel {
+            cur += 1u64
+            if cur > best {
+                best = cur
+            }
+        } else {
+            cur = 0u64
+        }
+    }
+    best
+}
+
+fn sh_is_common_functional_stem(stem: str) -> bool {
+    match stem {
+        "pag" | "sea" | "sor" | "fil" | "lan" | "loc" | "cur" | "for" | "the" | "vie" | "mod" | "tab" | "ste" | "sec" | "lis" | "ind" | "pla" | "art" | "doc" | "roo" | "cha" | "thr" | "msg" | "com" | "rep" | "dow" | "wid" | "hei" | "zoo" | "lat" | "lon" | "dat" | "tim" | "sta" | "end" | "use" | "ord" | "ite" | "pro" | "cat" | "key" | "tag" | "var" | "ver" | "det" | "exp" | "inc" | "fie" | "emp" | "par" | "cus" | "cou" | "hos" | "vou" => true,
+        _ => false,
+    }
+}
+
+/// Analyzes a parameter key for tracking affinity, functional affinity and
+/// structural grammar.
+pub fn sh_key_morph(key: str) -> KeyMorph {
+    let lower: str = sh_ascii_lower(key)
+    let tokens: Vec<str> = sh_key_tokens(key)
+    let token_count: u64 = tokens.len()
+    let tracking_score: f32 = 0.0
+    let functional_score: f32 = 0.0
+    let has_log_telemetry_root: bool = false
+    let has_id_suffix: bool = false
+    let has_marketing_compound_root: bool = false
+    let has_provenance_root: bool = false
+    let has_telemetry_target: bool = false
+    let has_from_range_qualifier: bool = false
+    let has_client_context_qualifier: bool = false
+
+    for t in tokens {
+        tracking_score += sh_tracking_token_weight(t)
+        functional_score += sh_functional_token_weight(t)
+        if sh_token_in_set(t, 0u8) {
+            has_log_telemetry_root = true
+        }
+        if sh_token_in_set(t, 1u8) {
+            has_id_suffix = true
+        }
+        if sh_token_in_set(t, 2u8) {
+            has_marketing_compound_root = true
+        }
+        if sh_token_in_set(t, 3u8) {
+            has_provenance_root = true
+        }
+        if sh_token_in_set(t, 4u8) {
+            has_telemetry_target = true
+        }
+        if sh_token_in_set(t, 5u8) {
+            has_from_range_qualifier = true
+        }
+        if sh_token_in_set(t, 6u8) {
+            has_client_context_qualifier = true
+        }
+    }
+
+    let has_from_in: bool = sh_find_from(lower, "from", 0u64) is .Some(_)
+    let has_to_in: bool = sh_find_from(lower, "to", 0u64) is .Some(_)
+    if has_client_context_qualifier && !has_from_range_qualifier && (has_from_in || has_to_in) {
+        functional_score = std.f32.max(functional_score - 0.55, 0.0)
+    }
+    if (token_count == 1u64 && (lower == "from" || lower == "to")) || (token_count >= 2u64 && has_from_range_qualifier && (has_from_in || has_to_in)) {
+        functional_score += 0.55
+    }
+
+    let is_logging_telemetry_compound: bool = token_count >= 2u64 && has_log_telemetry_root && has_id_suffix
+    let is_attribution_compound: bool = token_count >= 2u64 && has_provenance_root && has_telemetry_target
+    let is_underscore_private: bool = key.len() > 0u64 && key.byte(0u64) == 95u8
+
+    if is_logging_telemetry_compound || is_attribution_compound {
+        functional_score = 0.0
+    }
+    if has_id_suffix && (has_marketing_compound_root || has_provenance_root) {
+        tracking_score += 0.65
+    }
+
+    let strong_grammar: bool = is_logging_telemetry_compound
+        || is_attribution_compound
+        || lower.ends_with("clid")
+        || lower.ends_with("clickid")
+        || lower.ends_with("click_id")
+        || lower.starts_with("utm_")
+        || lower.starts_with("mtm_")
+        || lower.starts_with("hsa_")
+        || lower.starts_with("pk_")
+        || lower.starts_with("piwik_")
+        || lower.starts_with("matomo_")
+        || lower.starts_with("gad_")
+        || lower.starts_with("__hs")
+        || lower.starts_with("_hs")
+        || lower.starts_with("_ga")
+        || lower.starts_with("_gl")
+        || lower.starts_with("mc_")
+        || lower.starts_with("oly_")
+        || lower.starts_with("vero_")
+        || lower.starts_with("ref_")
+        || sh_starts_any(SH_TRACKING_PREFIXES, lower)
+        || sh_in_list(SH_TRACKING_EXACT, lower)
+
+    if strong_grammar {
+        tracking_score += 1.05
+    }
+
+    let is_ambiguous: bool = lower == "si" || lower == "ref" || lower == "referrer" || lower == "referer"
+        || lower == "cid" || lower == "src" || lower == "source" || lower == "r" || lower == "_r"
+        || lower == "t" || lower == "_t" || lower == "s" || lower == "via" || lower == "subid"
+        || lower == "app" || lower == "tag" || lower == "sr" || lower == "context"
+
+    let is_id_or_event_key: bool = lower.ends_with("id") || lower.ends_with("evt") || lower.ends_with("parms") || lower.ends_with("params") || has_id_suffix
+
+    // Clean stem without leading underscores for stem/flag heuristics.
+    let lead: u64 = 0u64
+    while lead < lower.len() && lower.byte(lead) == 95u8 {
+        lead += 1u64
+    }
+    let clean_stem: str = lower[lead..lower.len()]
+    let stem3: str = ""
+    if clean_stem.len() >= 4u64 && clean_stem.byte(0u64) >= 97u8 && clean_stem.byte(0u64) <= 122u8 && clean_stem.byte(1u64) >= 97u8 && clean_stem.byte(1u64) <= 122u8 && clean_stem.byte(2u64) >= 97u8 && clean_stem.byte(2u64) <= 122u8 && !sh_is_common_functional_stem(clean_stem[0u64..3u64]) {
+        stem3 = clean_stem[0u64..3u64].clone()
+    }
+    let has_vowels: bool = false
+    let all_alpha_stem: bool = true
+    for i in 0..clean_stem.len() {
+        let b: u8 = clean_stem.byte(i)
+        if b == 97u8 || b == 101u8 || b == 105u8 || b == 111u8 || b == 117u8 || b == 121u8 {
+            has_vowels = true
+        }
+        if !(b >= 97u8 && b <= 122u8) {
+            all_alpha_stem = false
+        }
+    }
+    let is_cryptic_short_flag: bool = functional_score == 0.0 && clean_stem.len() >= 2u64 && clean_stem.len() <= 3u64 && !has_vowels && all_alpha_stem
+        && !(clean_stem == "id" || clean_stem == "pg" || clean_stem == "hl" || clean_stem == "gl" || clean_stem == "os" || clean_stem == "js" || clean_stem == "db" || clean_stem == "km" || clean_stem == "gb" || clean_stem == "mb" || clean_stem == "kb" || clean_stem == "tv" || clean_stem == "hd")
+    let is_consonant_acronym: bool = functional_score == 0.0 && clean_stem.len() <= 6u64 && clean_stem.len() > 0u64 && all_alpha_stem && sh_max_consonant_run(clean_stem) >= 3u64
+
+    KeyMorph {
+        key_len: key.len()
+        token_count
+        tracking_root_score: std.f32.min(tracking_score, 1.5)
+        functional_root_score: std.f32.min(functional_score, 1.5)
+        has_strong_tracking_grammar: strong_grammar
+        is_underscore_private
+        is_id_or_event_key
+        is_cryptic_short_flag
+        is_consonant_acronym
+        stem3
+        is_ambiguous_carrier_key: is_ambiguous
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature vector
+// ---------------------------------------------------------------------------
+
+fn sh_bool_f(b: bool) -> f32 {
+    if b { 1.0 } else { 0.0 }
+}
+
+/// Extracts the 18 normalized lexical/entropy/morphological/context features.
+pub fn sh_features(ctx: view UrlCtx, key: str, value: str, param_index: u64) -> Features {
+    let morph: KeyMorph = sh_key_morph(key)
+    sh_features_with_morph(ctx, key, value, param_index, move morph)
+}
+
+/// Same as `sh_features` reusing a precomputed morphology.
+pub fn sh_features_with_morph(ctx: view UrlCtx, key: str, value: str, param_index: u64, move morph: KeyMorph) -> Features {
+    let ent: EntropyMetrics = sh_entropy(value)
+    let sig: ValueSig = sh_value_sig(value, ent.shannon)
+    let total: u64 = ctx.total_query_params
+    let position_ratio: f32 = if total > 1u64 { param_index.to_f32() / (total - 1u64).to_f32() } else { 0.5 }
+    let len_scaled: f32 = std.f32.clamp(ent.length.to_f32() / 64.0, 0.0, 1.5)
+    let info_scaled: f32 = std.f32.clamp(ent.total_bits / 240.0, 0.0, 1.5)
+    let sibling_boost: f32 = std.f32.clamp(ctx.known_tracking_siblings.to_f32() / 3.0, 0.0, 1.0)
+
+    let vals: [f32; 18] = [
+        morph.tracking_root_score,
+        morph.functional_root_score,
+        sh_bool_f(morph.has_strong_tracking_grammar),
+        sh_bool_f(morph.is_ambiguous_carrier_key),
+        len_scaled,
+        std.f32.min(ent.shannon / 5.5, 1.2),
+        ent.normalized,
+        info_scaled,
+        ent.transition_rate,
+        ent.digit_ratio,
+        sh_bool_f(sig.is_known_click_envelope),
+        sh_bool_f(sig.is_uuid || sig.is_long_hex),
+        sh_bool_f(sig.is_dense_opaque_blob || sig.is_telemetry_tuple),
+        sh_bool_f(sig.is_email_or_pii_leak),
+        sh_bool_f(sig.is_clean_small_integer),
+        sh_bool_f(sig.is_clean_short_word),
+        sh_bool_f(ctx.path_has_terminal_id),
+        0.5 * position_ratio + 0.5 * sibling_boost,
+    ]
+
+    Features {
+        values: vals
+        position_ratio
+        raw_entropy: ent.shannon
+        strong_grammar: morph.has_strong_tracking_grammar
+        underscore_private: morph.is_underscore_private
+        id_or_event_key: morph.is_id_or_event_key
+        cryptic_short_flag: morph.is_cryptic_short_flag
+        consonant_acronym: morph.is_consonant_acronym
+        stem3: morph.stem3
+        ambiguous_carrier: morph.is_ambiguous_carrier_key
+        functional_root: morph.functional_root_score
+        tracking_root: morph.tracking_root_score
+        dense_opaque_blob: sig.is_dense_opaque_blob
+        compact_mixed_id: sig.is_compact_mixed_id
+        long_numeric_id: sig.is_long_numeric_id
+        known_click_envelope: sig.is_known_click_envelope
+        unix_epoch_timestamp: sig.is_unix_epoch_timestamp
+        telemetry_tuple: sig.is_telemetry_tuple
+        email_or_pii_leak: sig.is_email_or_pii_leak
+        boolean_or_unit_flag: sig.is_boolean_or_unit_flag
+        clean_small_integer: sig.is_clean_small_integer
+        clean_short_word: sig.is_clean_short_word
+        path_has_terminal_id: ctx.path_has_terminal_id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Logistic classifier
+// ---------------------------------------------------------------------------
+
+/// Calibrated baseline log-odds favoring parameter preservation when uncertain.
+pub const SH_BIAS: f32 = -1.65
+
+/// Linear weights aligned with `Features::values` (18 features).
+pub const SH_WEIGHTS: [f32; 18] = [
+    2.20, -2.60, 2.40, 0.40, 0.30, 0.35, 0.20, 0.25, 0.20,
+    -0.15, 2.10, 0.35, 0.25, 1.60, -1.10, -0.85, 0.40, 0.75,
+]
+
+fn sh_sigmoid(z: f32) -> f32 {
+    1.0 / (1.0 + std.f32.exp(-z))
+}
+
+fn sh_is_semantic_entity_id(k: str) -> bool {
+    k == "user_id" || k == "order_id" || k == "doc_id" || k == "item_id" || k == "product_id"
+        || k == "category_id" || k == "cat_id" || k == "post_id" || k == "page_id" || k == "file_id"
+        || k == "goods_id" || k == "pid" || k == "gid" || k == "listing_id" || k == "sku_id"
+        || k == "variant_id" || k == "offer_id" || k == "ref_id" || k == "ref_no" || k == "ref_code"
+        || k == "reference_id" || k == "invoice_id" || k == "tx_id" || k == "txn_id"
+}
+
+fn sh_is_affiliate_tag_value(lower_val: str) -> bool {
+    let parts: Vec<str> = lower_val.split("-")
+    if parts.len() != 2u64 {
+        return false
+    }
+    let prefix: str = parts[0]
+    let suffix: str = parts[1]
+    if prefix.len() == 0u64 || suffix.len() != 2u64 {
+        return false
+    }
+    if suffix.byte(0u64) < 48u8 || suffix.byte(0u64) > 57u8 || suffix.byte(1u64) < 48u8 || suffix.byte(1u64) > 57u8 {
+        return false
+    }
+    suffix == "20" || suffix == "21" || suffix == "22" || suffix == "23" || suffix == "24" || suffix == "25"
+}
+
+fn sh_stem_active(ctx: view UrlCtx, stem: str) -> bool {
+    if stem.len() != 3u64 || ctx.active_stems.len() == 0u64 {
+        return false
+    }
+    let needle: str = "|${stem}|"
+    sh_find_from(ctx.active_stems, needle, 0u64) is .Some(_)
+}
+
+fn sh_has_vowel_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 97u8 || b == 101u8 || b == 105u8 || b == 111u8 || b == 117u8 || b == 121u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Second-order feature interactions that separate overloaded keys safely.
+pub fn sh_interaction(ctx: view UrlCtx, key: str, value: str, fv: view Features) -> f32 {
+    let lower_key: str = sh_ascii_lower(key)
+    let lower_val: str = sh_ascii_lower(value)
+    let delta: f32 = 0.0
+    let trusted_origin: bool = !ctx.has_userinfo && !ctx.has_path_confusion
+
+    if fv.ambiguous_carrier && (fv.dense_opaque_blob || fv.known_click_envelope) && fv.path_has_terminal_id {
+        delta += 1.55
+    }
+    if (lower_key == "ref" || lower_key == "referrer" || lower_key == "referer" || lower_key == "source") && fv.path_has_terminal_id && fv.functional_root < 0.1 {
+        delta += 1.35
+    }
+    if trusted_origin {
+        let feature_share: bool = lower_key == "feature" && (lower_val == "shared" || lower_val == "share" || lower_val == "youtu.be" || lower_val == "player_embedded" || lower_val.starts_with("emb_"))
+        let app_share: bool = lower_key == "app" && (lower_val == "desktop" || lower_val == "m" || lower_val == "mobile")
+        if feature_share || app_share {
+            delta += 2.40
+        }
+    }
+    if trusted_origin && ctx.is_item_detail_path && (lower_key == "sr" || lower_key == "sprefix" || lower_key == "qid" || lower_key == "crid" || lower_key == "dib" || lower_key == "dib_tag") {
+        delta += 5.20
+    }
+    if trusted_origin && lower_key == "tag" && sh_is_affiliate_tag_value(lower_val) {
+        delta += 2.10
+    }
+    if fv.functional_root < 0.05 && (fv.unix_epoch_timestamp || fv.telemetry_tuple) && fv.path_has_terminal_id {
+        delta += 1.65
+    }
+    if fv.functional_root < 0.05 && !fv.strong_grammar && (fv.known_click_envelope || (fv.dense_opaque_blob && (fv.tracking_root >= 0.25 || fv.underscore_private || fv.ambiguous_carrier))) && fv.path_has_terminal_id {
+        delta += 0.90
+    }
+    if lower_key == "s" && fv.path_has_terminal_id && ctx.known_tracking_siblings >= 1u64 && fv.clean_small_integer {
+        delta += 2.35
+    }
+    if fv.underscore_private && fv.functional_root < 0.05 {
+        delta += 2.15
+        if fv.path_has_terminal_id || fv.compact_mixed_id || fv.dense_opaque_blob || fv.long_numeric_id {
+            delta += 0.75
+        }
+    }
+    let semantic: bool = sh_is_semantic_entity_id(lower_key)
+    if fv.long_numeric_id && fv.functional_root < 0.05 && !semantic && (fv.underscore_private || ctx.path_has_terminal_id || ctx.known_tracking_siblings >= 1u64) {
+        delta += 1.95
+    }
+    if trusted_origin && ctx.path_has_terminal_id && fv.functional_root < 0.05 && fv.id_or_event_key && (ctx.is_item_detail_path || ctx.shared_prefix_cohort_max >= 2u64) && ctx.known_tracking_siblings >= 2u64 && !semantic {
+        delta += 3.15
+    }
+    if fv.compact_mixed_id && fv.path_has_terminal_id && fv.functional_root < 0.05 && (fv.ambiguous_carrier || fv.underscore_private || ctx.known_tracking_siblings >= 1u64) {
+        delta += 1.35
+    }
+    if ctx.known_tracking_siblings >= 1u64 && fv.functional_root < 0.05 && (fv.tracking_root >= 0.30 || fv.underscore_private || fv.ambiguous_carrier || fv.long_numeric_id) {
+        delta += 1.10
+    }
+    if fv.functional_root < 0.05 && fv.stem3.len() == 3u64 && sh_stem_active(ctx, fv.stem3) {
+        delta += 3.45
+    }
+    if fv.consonant_acronym && fv.functional_root < 0.05 && ctx.known_tracking_siblings >= 2u64 && lower_key.len() <= 4u64 && !sh_has_vowel_ascii(lower_key) && !(sh_find_from(value, "=", 0u64) is .Some(_)) {
+        delta += 1.65
+    }
+    if ctx.is_canonical_entity_path && ctx.known_tracking_siblings >= 2u64 && fv.functional_root < 0.05 && fv.cryptic_short_flag && fv.boolean_or_unit_flag {
+        delta += 3.10
+    }
+    if fv.strong_grammar && (fv.clean_short_word || fv.clean_small_integer) {
+        delta += 0.90
+    }
+    delta
+}
+
+fn sh_reason(fv: view Features, label: Label, prob: f32) -> str {
+    match label {
+        .Tracking => {
+            if fv.strong_grammar {
+                "tracking key grammar (p=${sh_fmt2(prob)})"
+            } else if fv.known_click_envelope {
+                "click-ID cryptographic payload (p=${sh_fmt2(prob)})"
+            } else if fv.email_or_pii_leak {
+                "PII/email leakage token (p=${sh_fmt2(prob)})"
+            } else if fv.dense_opaque_blob {
+                "high-entropy opaque token (${sh_fmt2(fv.raw_entropy)} bits/char, p=${sh_fmt2(prob)})"
+            } else if fv.underscore_private {
+                "underscore instrumentation parameter (p=${sh_fmt2(prob)})"
+            } else if fv.compact_mixed_id {
+                "compact mixed-class attribution token (p=${sh_fmt2(prob)})"
+            } else {
+                "morphological/contextual tracking signature (p=${sh_fmt2(prob)})"
+            }
+        }
+        .Uncertain => "borderline token (${sh_fmt2(fv.raw_entropy)} bits/char, p=${sh_fmt2(prob)})",
+        .Functional => {
+            if fv.functional_root > 0.0 {
+                "functional semantic key (p=${sh_fmt2(prob)})"
+            } else {
+                "low-risk benign parameter (p=${sh_fmt2(prob)})"
+            }
+        }
+    }
+}
+
+/// Formats a probability or entropy with two decimals.
+pub fn sh_fmt2(x: f32) -> str {
+    let scaled: i64 = (x * 100.0 + 0.5).to_i64()
+    let whole: i64 = scaled / 100i64
+    let frac: i64 = scaled % 100i64
+    if frac < 0i64 {
+        "${whole}.${-frac}"
+    } else if frac < 10i64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+/// Scores a feature vector. `sibling_boost` is used for pass-2 re-evaluation.
+pub fn sh_score_features(ctx: view UrlCtx, key: str, value: str, move fv: Features, preset: Preset) -> Decision {
+    let logit: f32 = SH_BIAS
+    for i in 0..18u64 {
+        logit += SH_WEIGHTS[i] * fv.values[i]
+    }
+    logit += sh_interaction(ctx, key, value, fv)
+    let prob: f32 = sh_sigmoid(logit)
+    let strip_at: f32 = sh_strip_threshold(preset)
+    let uncertain_at: f32 = sh_uncertain_lower(preset)
+    let label: Label = if prob >= strip_at {
+        .Tracking
+    } else if prob >= uncertain_at {
+        .Uncertain
+    } else {
+        .Functional
+    }
+    let reason: str = sh_reason(fv, label, prob)
+    Decision { label, probability: prob, entropy_bits: fv.raw_entropy, reason, features: fv }
+}
+
+/// Classifies one parameter from scratch.
+pub fn sh_classify(ctx: view UrlCtx, key: str, value: str, param_index: u64, preset: Preset) -> Decision {
+    let fv: Features = sh_features(ctx, key, value, param_index)
+    sh_score_features(ctx, key, value, move fv, preset)
+}
+
+/// Pass-2 re-evaluation reusing the extracted feature vector with an updated
+/// sibling count (factor-graph sibling propagation).
+pub fn sh_reclassify(ctx: view UrlCtx, key: str, value: str, move fv_in: Features, preset: Preset) -> Decision {
+    let fv: Features = fv_in
+    let sibling_boost: f32 = std.f32.clamp(ctx.known_tracking_siblings.to_f32() / 3.0, 0.0, 1.0)
+    fv.values[17] = 0.5 * fv.position_ratio + 0.5 * sibling_boost
+    sh_score_features(ctx, key, value, move fv, preset)
+}

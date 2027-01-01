@@ -1,0 +1,325 @@
+/// Path and fragment sanitizers plus resource-path identification helpers.
+namespace shuddhi
+
+fn sh_is_stack_exchange_host(host: str) -> bool {
+    if host == "stackoverflow.com" || host == "superuser.com" || host == "serverfault.com" || host == "askubuntu.com" || host == "mathoverflow.net" {
+        return true
+    }
+    host.ends_with(".stackexchange.com")
+}
+
+fn sh_all_ascii_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn sh_strip_stack_exchange_sharer(host: str, path: str) -> Option<(str, str)> {
+    if !sh_is_stack_exchange_host(host) {
+        return .None
+    }
+    let raw_parts: Vec<str> = path.split("/")
+    let parts: Vec<str> = []
+    for i in 0..raw_parts.len() {
+        if raw_parts[i].len() > 0u64 {
+            parts.push(raw_parts[i].clone())
+        }
+    }
+    if parts.len() == 3u64 {
+        let kind: str = parts[0]
+        let id: str = parts[1]
+        let uid: str = parts[2]
+        if (kind == "q" || kind == "a") && sh_all_ascii_digits(id) && sh_all_ascii_digits(uid) {
+            return .Some(("/${kind}/${id}", uid.clone()))
+        }
+    }
+    .None
+}
+
+fn sh_tracking_path_segment(seg: str) -> bool {
+    if seg.starts_with("ref=") || seg.starts_with("ref_=") || seg.starts_with("utm_") || seg.starts_with("fbclid=") || seg.starts_with("gclid=") {
+        return true
+    }
+    let low: str = sh_ascii_lower(seg)
+    low.starts_with("ref=") || low.starts_with("ref_=") || low.starts_with("utm_") || low.starts_with("fbclid=") || low.starts_with("gclid=")
+}
+
+fn sh_strip_jsessionid(seg: str) -> Option<(str, str)> {
+    if sh_find_from(seg, ";", 0u64) is .None {
+        return .None
+    }
+    let parts: Vec<str> = seg.split(";")
+    if parts.len() == 0u64 {
+        return .None
+    }
+    let base: str = parts[0]
+    let kept: Vec<str> = []
+    let removed_val: str = ""
+    let found: bool = false
+    for i in 1..parts.len() {
+        let part: str = parts[i]
+        let low: str = sh_ascii_lower(part)
+        if low == "jsessionid" || low.starts_with("jsessionid=") {
+            found = true
+            if sh_find_from(part, "=", 0u64) is .Some(eq) {
+                removed_val = part[eq + 1u64..part.len()].clone()
+            } else {
+                removed_val = ""
+            }
+        } else if part.len() > 0u64 {
+            kept.push(part.clone())
+        }
+    }
+    if !found {
+        return .None
+    }
+    if kept.len() == 0u64 {
+        return .Some((base.clone(), removed_val))
+    }
+    let rebuilt: str = base.clone()
+    for i in 0..kept.len() {
+        rebuilt.push(";")
+        rebuilt.push(kept[i])
+    }
+    .Some((rebuilt, removed_val))
+}
+
+fn sh_path_record(key: str, value: str, reason: str, impact: Impact) -> ParamRecord {
+    ParamRecord {
+        key: key.clone()
+        value_preview: sh_preview(value, 28u64)
+        location: "path"
+        label: .Tracking
+        confidence: 0.96
+        entropy_bits: 0.0
+        source: .Structural
+        reason: reason.clone()
+        impact
+    }
+}
+
+/// Removes unmistakable tracking segments embedded in the path
+/// (`/dp/B08N5WRWNW/ref=sr_1_1`, Stack Exchange sharer IDs, `;jsessionid=`).
+pub fn sh_sanitize_path(mut p: UrlParts) -> Vec<ParamRecord> {
+    let removed: Vec<ParamRecord> = []
+    let raw_path: str = p.path
+    if raw_path.len() == 0u64 {
+        return removed
+    }
+    let trusted_origin: bool = p.userinfo.len() == 0u64
+    if trusted_origin {
+        if sh_strip_stack_exchange_sharer(p.host, raw_path) is .Some(pair) {
+            let (new_path, uid) = pair
+            p.path = new_path
+            removed.push(ParamRecord {
+                key: "sharer_uid"
+                value_preview: sh_preview(uid, 28u64)
+                location: "path"
+                label: .Tracking
+                confidence: 0.97
+                entropy_bits: 0.0
+                source: .Structural
+                reason: "Stack Exchange path-embedded sharer user ID"
+                impact: .IdentityLeak
+            })
+            return removed
+        }
+    }
+    let has_eq: bool = sh_find_from(raw_path, "=", 0u64) is .Some(_)
+    let has_semi: bool = sh_find_from(raw_path, ";", 0u64) is .Some(_)
+    if !has_eq && !has_semi {
+        return removed
+    }
+    let segments: Vec<str> = raw_path.split("/")
+    if segments.len() <= 1u64 {
+        return removed
+    }
+    let kept: Vec<str> = []
+    let has_resource_prefix: bool = false
+    for idx in 0..segments.len() {
+        let seg: str = segments[idx]
+        let is_tracking: bool = has_resource_prefix && sh_tracking_path_segment(seg)
+        if is_tracking {
+            let k: str = seg.clone()
+            let v: str = ""
+            if sh_find_from(seg, "=", 0u64) is .Some(eq) {
+                k = seg[0u64..eq].clone()
+                v = seg[eq + 1u64..seg.len()].clone()
+            }
+            removed.push(sh_path_record(k, v, "path-embedded referral/tracking segment", .StandardTracker))
+            continue
+        }
+        if sh_strip_jsessionid(seg) is .Some(pair) {
+            let (cleaned_seg, jsid_val) = pair
+            removed.push(sh_path_record("jsessionid", jsid_val, "path-matrix container session identifier", .StandardTracker))
+            if idx > 0u64 && cleaned_seg.len() > 0u64 {
+                has_resource_prefix = true
+            }
+            kept.push(cleaned_seg)
+            continue
+        }
+        if idx > 0u64 && seg.len() > 0u64 {
+            has_resource_prefix = true
+        }
+        kept.push(seg.clone())
+    }
+    if removed.len() > 0u64 {
+        let rebuilt: str = ""
+        for i in 0..kept.len() {
+            if i > 0u64 {
+                rebuilt.push("/")
+            }
+            rebuilt.push(kept[i])
+        }
+        if rebuilt.len() == 0u64 {
+            rebuilt.push("/")
+        }
+        p.path = rebuilt
+    }
+    removed
+}
+
+fn sh_frag_record(key: str, value: str, reason: str, confidence: f32, impact: Impact) -> ParamRecord {
+    ParamRecord {
+        key: key.clone()
+        value_preview: sh_preview(value, 28u64)
+        location: "fragment"
+        label: .Tracking
+        confidence
+        entropy_bits: 0.0
+        source: .Structural
+        reason: reason.clone()
+        impact
+    }
+}
+
+/// Cleans tracking tokens placed in `#fragments` while preserving E2EE keys
+/// (`#!...`, `key=`, `k=`, `secret=`, ...) and documentation anchors.
+pub fn sh_sanitize_fragment(mut p: UrlParts, strip_text_fragments: bool) -> Vec<ParamRecord> {
+    let removed: Vec<ParamRecord> = []
+    if !p.has_fragment {
+        return removed
+    }
+    let frag: str = p.fragment.clone()
+    if frag.len() == 0u64 {
+        p.has_fragment = false
+        p.fragment = ""
+        removed.push(sh_frag_record("#", "", "dangling empty fragment delimiter", 0.99, .StandardTracker))
+        return removed
+    }
+    if frag.byte(0u64) == 33u8 {
+        return removed
+    }
+    let has_text_dir: bool = sh_find_from(frag, ":~:text=", 0u64) is .Some(_)
+    if has_text_dir {
+        if !strip_text_fragments {
+            return removed
+        }
+    } else if sh_find_from(frag, "=", 0u64) is .None {
+        return removed
+    }
+    if has_text_dir {
+        let at: u64 = sh_find_from(frag, ":~:text=", 0u64) ?? 0u64
+        let prefix: str = frag[0u64..at]
+        let text_frag: str = frag[at + 7u64..frag.len()].clone()
+        removed.push(sh_frag_record(":~:text", text_frag, "browser text-highlight fragment", 0.90, .StandardTracker))
+        let cut: u64 = prefix.len()
+        while cut > 0u64 && prefix.byte(cut - 1u64) == 35u8 {
+            cut -= 1u64
+        }
+        if cut == 0u64 {
+            p.has_fragment = false
+            p.fragment = ""
+        } else {
+            p.has_fragment = true
+            p.fragment = prefix[0u64..cut].clone()
+        }
+        return removed
+    }
+    let parts: Vec<str> = frag.split("&")
+    let kept: Vec<str> = []
+    for part in parts {
+        if sh_find_from(part, "=", 0u64) is .Some(eq) {
+            let k: str = part[0u64..eq]
+            let v: str = part[eq + 1u64..part.len()]
+            let lk: str = sh_ascii_lower(k)
+            let protected: bool = lk == "key" || lk == "k" || lk == "secret" || lk == "pw" || lk == "pass" || lk == "json" || lk == "code" || lk == "access_token" || lk == "id_token"
+            let morph: KeyMorph = sh_key_morph(k)
+            let is_tracker: bool = !protected && (morph.has_strong_tracking_grammar || lk == "fbclid" || lk == "gclid" || lk == "igshid" || lk == "xtor")
+            if is_tracker {
+                removed.push(sh_frag_record(k.clone(), v.clone(), "fragment-embedded tracking parameter", 0.95, .StandardTracker))
+            } else {
+                kept.push(part.clone())
+            }
+        } else if part.len() > 0u64 {
+            kept.push(part.clone())
+        }
+    }
+    if removed.len() > 0u64 {
+        if kept.len() == 0u64 {
+            p.has_fragment = false
+            p.fragment = ""
+        } else {
+            let rebuilt: str = ""
+            for i in 0..kept.len() {
+                if i > 0u64 {
+                    rebuilt.push("&")
+                }
+                rebuilt.push(kept[i])
+            }
+            p.has_fragment = true
+            p.fragment = rebuilt
+        }
+    }
+    removed
+}
+
+/// Share-ready canonicalization: shortens verbose Amazon product paths to
+/// `/dp/<ASIN>`. Returns Some(new_path) when the path was shortened.
+pub fn sh_canonical_share_path(p: view UrlParts) -> Option<str> {
+    if p.userinfo.len() > 0u64 {
+        return .None
+    }
+    if sh_find_from(p.path, "//", 0u64) is .Some(_) {
+        return .None
+    }
+    if !sh_host_has_brand(p.host, "amazon") {
+        return .None
+    }
+    let at: Option<u64> = sh_find_from(p.path, "/dp/", 0u64)
+    if at is .None {
+        return .None
+    }
+    let pos: u64 = at ?? 0u64
+    if pos == 0u64 {
+        return .None
+    }
+    let after: str = p.path[pos + 4u64..p.path.len()].clone()
+    let segs: Vec<str> = after.split("/")
+    if segs.len() == 0u64 {
+        return .None
+    }
+    let asin: str = segs[0]
+    if asin.len() != 10u64 {
+        return .None
+    }
+    for i in 0..10u64 {
+        let b: u8 = asin.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !ok {
+            return .None
+        }
+    }
+    let short_path: str = "/dp/${asin}"
+    if short_path == p.path {
+        return .None
+    }
+    .Some(short_path)
+}

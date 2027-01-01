@@ -1,0 +1,281 @@
+/// Shared data model for the Shuddhi purification engine.
+namespace shuddhi
+
+/// Cleaning aggressiveness preset (mirrors the upstream Shuddhi conformal bands).
+@derive(Copy, Eq, Show)
+pub enum Preset {
+    Conservative,
+    Balanced,
+    Strict,
+    ShareReady,
+}
+
+/// Final verdict for one parameter.
+@derive(Copy, Eq, Show)
+pub enum Label {
+    Tracking,
+    Functional,
+    Uncertain,
+}
+
+/// Which layer produced a decision.
+@derive(Copy, Eq, Show)
+pub enum Source {
+    Guardrail,
+    Unwrapper,
+    Classifier,
+    Prior,
+    Memory,
+    Structural,
+    Hygiene,
+    Preset,
+}
+
+/// Privacy impact class of a removed parameter.
+@derive(Copy, Eq, Show)
+pub enum Impact {
+    StandardTracker,
+    IdentityLeak,
+    FunctionalPreserved,
+}
+
+/// URL context shared by the classifier and the guardrails.
+pub struct UrlCtx {
+    pub host: str
+    pub path: str
+    pub has_userinfo: bool
+    pub has_path_confusion: bool
+    pub has_auth_context: bool
+    pub has_signed_context: bool
+    pub is_transactional_path: bool
+    pub is_item_detail_path: bool
+    pub is_canonical_entity_path: bool
+    pub path_has_terminal_id: bool
+    pub total_query_params: u64
+    pub known_tracking_siblings: u64
+    pub active_stems: str
+    pub shared_prefix_cohort_max: u64
+}
+
+/// Feature vector produced by the Layer 3 classifier for one parameter.
+pub struct Features {
+    pub values: [f32; 18],
+    pub position_ratio: f32,
+    pub raw_entropy: f32,
+    pub strong_grammar: bool,
+    pub underscore_private: bool,
+    pub id_or_event_key: bool,
+    pub cryptic_short_flag: bool,
+    pub consonant_acronym: bool,
+    pub stem3: str,
+    pub ambiguous_carrier: bool,
+    pub functional_root: f32,
+    pub tracking_root: f32,
+    pub dense_opaque_blob: bool,
+    pub compact_mixed_id: bool,
+    pub long_numeric_id: bool,
+    pub known_click_envelope: bool,
+    pub unix_epoch_timestamp: bool,
+    pub telemetry_tuple: bool,
+    pub email_or_pii_leak: bool,
+    pub boolean_or_unit_flag: bool,
+    pub clean_small_integer: bool,
+    pub clean_short_word: bool,
+    pub path_has_terminal_id: bool,
+}
+
+/// Classifier verdict.
+pub struct Decision {
+    pub label: Label
+    pub probability: f32
+    pub entropy_bits: f32
+    pub reason: str
+    pub features: Features
+}
+
+/// Audit record for a removed or kept parameter.
+pub struct ParamRecord {
+    pub key: str
+    pub value_preview: str
+    pub location: str
+    pub label: Label
+    pub confidence: f32
+    pub entropy_bits: f32
+    pub source: Source
+    pub reason: str
+    pub impact: Impact
+}
+
+/// Security or hygiene warning about a URL.
+pub struct CleanWarning {
+    pub kind: str
+    pub host: str
+    pub message: str
+}
+
+/// Engine options.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub preset: Preset = Preset.Balanced
+    pub strip_text_fragments: bool = false
+    pub max_unwrap_depth: u64 = 10u64
+}
+
+/// Complete result of cleaning one URL.
+pub struct CleanOutcome {
+    pub original: str
+    pub cleaned: str
+    pub changed: bool
+    pub removed: Vec<ParamRecord>
+    pub kept: Vec<ParamRecord>
+    pub unwrapped_hops: Vec<str>
+    pub warnings: Vec<CleanWarning>
+    pub wrapped: bool
+    pub signed: bool
+    pub elapsed_ns: u64
+    pub bytes_saved: i64
+    pub host: str
+    pub input_kind: str
+    pub valid: bool
+}
+
+/// Result of cleaning every URL in a text blob.
+pub struct TextOutcome {
+    pub original: str
+    pub cleaned: str
+    pub changed: bool
+    pub urls_found: u64
+    pub urls_cleaned: u64
+    pub total_params_removed: u64
+    pub reports: Vec<CleanOutcome>
+}
+
+/// Confidence threshold at or above which the classifier strips a parameter.
+pub fn sh_strip_threshold(p: Preset) -> f32 {
+    match p {
+        .Conservative => 0.90,
+        .Balanced => 0.62,
+        .Strict => 0.55,
+        .ShareReady => 0.55,
+    }
+}
+
+/// Lower bound of the uncertain band.
+pub fn sh_uncertain_lower(p: Preset) -> f32 {
+    match p {
+        .Conservative => 0.50,
+        .Balanced => 0.36,
+        .Strict => 0.30,
+        .ShareReady => 0.30,
+    }
+}
+
+/// Default options for a preset.
+pub fn sh_options(p: Preset) -> Options {
+    let strip_text: bool = match p {
+        .Strict | .ShareReady => true,
+        _ => false,
+    }
+    Options { preset: p, strip_text_fragments: strip_text, max_unwrap_depth: 10u64 }
+}
+
+/// Parses a preset name (`conservative`, `balanced`, `strict`, `share_ready` / `share-ready`).
+pub fn sh_parse_preset(name: str) -> Option<Preset> {
+    if sh_eq_ignore_case(name, "conservative") || sh_eq_ignore_case(name, "paranoid") {
+        return .Some(.Conservative)
+    }
+    if sh_eq_ignore_case(name, "balanced") || sh_eq_ignore_case(name, "default") {
+        return .Some(.Balanced)
+    }
+    if sh_eq_ignore_case(name, "strict") || sh_eq_ignore_case(name, "aggressive") {
+        return .Some(.Strict)
+    }
+    if sh_eq_ignore_case(name, "share_ready") || sh_eq_ignore_case(name, "share-ready") || sh_eq_ignore_case(name, "share") {
+        return .Some(.ShareReady)
+    }
+    .None
+}
+
+/// Stable machine-readable name of a preset.
+pub fn sh_preset_name(p: Preset) -> str {
+    match p {
+        .Conservative => "conservative",
+        .Balanced => "balanced",
+        .Strict => "strict",
+        .ShareReady => "share_ready",
+    }
+}
+
+/// Stable machine-readable label name.
+pub fn sh_label_name(l: Label) -> str {
+    match l {
+        .Tracking => "tracking",
+        .Functional => "functional",
+        .Uncertain => "uncertain",
+    }
+}
+
+/// Stable machine-readable source name.
+pub fn sh_source_name(s: Source) -> str {
+    match s {
+        .Guardrail => "layer1.guardrail",
+        .Unwrapper => "layer2.unwrapper",
+        .Classifier => "layer3.classifier",
+        .Prior => "layer4.prior",
+        .Memory => "layer5.memory",
+        .Structural => "structural",
+        .Hygiene => "unicode.hygiene",
+        .Preset => "preset",
+    }
+}
+
+/// Stable machine-readable impact name.
+pub fn sh_impact_name(i: Impact) -> str {
+    match i {
+        .StandardTracker => "standard_tracker",
+        .IdentityLeak => "identity_leak",
+        .FunctionalPreserved => "functional_preserved",
+    }
+}
+
+/// Truncates a value to a short safe preview (max `limit` bytes, never
+/// splitting a UTF-8 sequence, ASCII-ellipsis at the cut).
+pub fn sh_preview(value: str, limit: u64) -> str {
+    if value.len() <= limit {
+        return value.clone()
+    }
+    let cut: u64 = limit
+    if cut > value.len() {
+        cut = value.len()
+    }
+    while cut > 0u64 && cut < value.len() && (value.byte(cut) & 0xC0u8) == 128u8 {
+        cut -= 1u64
+    }
+    let out: str = value[0u64..cut].clone()
+    out.push("…")
+    out
+}
+
+/// Escapes a string for safe single-line display (control characters only;
+/// valid UTF-8 sequences pass through intact).
+pub fn sh_display_safe(s: str) -> str {
+    let out: str = ""
+    out.reserve(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            out.push("␀")
+            i += 1u64
+        } else if b >= 128u8 {
+            let d = std.text.decode_char(s, i)
+            out.push(s[i..i + d.len])
+            i += d.len
+        } else {
+            out.push_scalar(b.to_u32())
+            i += 1u64
+        }
+    }
+    out
+}
+

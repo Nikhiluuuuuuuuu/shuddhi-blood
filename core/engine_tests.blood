@@ -1,0 +1,153 @@
+namespace shuddhi
+
+fn sh_t_clean(raw: str) -> str {
+    let o = sh_clean_url(raw, sh_options(.Balanced))
+    assert o.valid
+    o.cleaned.clone()
+}
+
+test "youtube share link strips si and utm, keeps timestamp" {
+    assert sh_t_clean("https://youtu.be/dQw4w9WgXcQ?si=ShareTok123&t=42&utm_source=social") == "https://youtu.be/dQw4w9WgXcQ?t=42"
+    assert sh_t_clean("https://www.youtube.com/watch?v=dQw4w9WgXcQ&feature=shared&pp=ygUJabc") == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+}
+
+test "figma keeps node-id and t, strips utm" {
+    assert sh_t_clean("https://www.figma.com/design/abcXYZ/System?node-id=102-44&t=AbC&utm_source=slack") == "https://www.figma.com/design/abcXYZ/System?node-id=102-44&t=AbC"
+}
+
+test "amazon product url strips search journey and affiliate tag" {
+    assert sh_t_clean("https://www.amazon.com/dp/B08N5WRWNW/ref=sr_1_1?tag=partner-20&psc=1&qid=1234567890&sr=1-1&utm_source=x") == "https://www.amazon.com/dp/B08N5WRWNW?psc=1"
+}
+
+test "signed urls are preserved byte for byte" {
+    let raw = "https://bucket.s3.amazonaws.com/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abcd&X-Amz-Expires=3600&utm_source=x"
+    let o = sh_clean_url(raw, sh_options(.Balanced))
+    assert o.signed
+    assert !o.changed
+    assert o.cleaned == raw
+    let cf = "https://d111.cloudfront.net/video.mp4?Expires=123&Sig=abc&Key-Pair-Id=APK&utm_source=x"
+    let o2 = sh_clean_url(cf, sh_options(.Balanced))
+    assert o2.signed
+    assert o2.cleaned == cf
+}
+
+test "oauth handshake parameters are kept" {
+    let raw = "https://accounts.example.com/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&response_type=code&state=xyz"
+    let o = sh_clean_url(raw, sh_options(.Balanced))
+    assert o.cleaned == raw
+    assert o.removed.len() == 0u64
+}
+
+test "unwraps facebook redirect and cleans target" {
+    let o = sh_clean_url("https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.org%2F%3Futm_source%3Dfb%26id%3D7&h=AT123", sh_options(.Balanced))
+    assert o.wrapped
+    assert o.cleaned == "https://example.org/?id=7"
+    assert o.unwrapped_hops.len() == 1u64
+}
+
+test "unwraps google amp cache" {
+    let o = sh_clean_url("https://www.google.com/amp/s/example.com/post?utm_source=amp", sh_options(.Balanced))
+    assert o.wrapped
+    assert o.cleaned == "https://example.com/post"
+}
+
+test "unwraps outlook safelinks" {
+    let o = sh_clean_url("https://nam02.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.com%2Fpath%3Futm_source%3Dmail&data=05%7C01%7C", sh_options(.Balanced))
+    assert o.wrapped
+    assert o.cleaned == "https://example.com/path"
+}
+
+test "unwraps bing a1 base64 wrapper" {
+    let o = sh_clean_url("https://www.bing.com/ck/a?!&&p=abc&u=a1aHR0cHM6Ly9leGFtcGxlLmNvbS9wYWdlP3V0bV9zb3VyY2U9YmluZw&ntb=1", sh_options(.Balanced))
+    assert o.wrapped
+    assert o.cleaned == "https://example.com/page"
+}
+
+test "unwraps nested wrappers" {
+    let inner = "https%3A%2F%2Fexample.com%2Fa%3Futm_source%3Dx"
+    let mid = "https%3A%2F%2Fl.facebook.com%2Fl.php%3Fu%3D${inner}"
+    let raw = "https://click.example-esp.com/redirect?url=${mid}"
+    let o = sh_clean_url(raw, sh_options(.Balanced))
+    assert o.wrapped
+    assert o.cleaned == "https://example.com/a"
+}
+
+test "strips invisible watermark codepoints" {
+    let o = sh_clean_url("https://example.com/pa\u{200B}th?utm_source=x\u{FEFF}", sh_options(.Balanced))
+    assert o.cleaned == "https://example.com/path"
+    assert o.removed.len() == 2u64
+}
+
+test "fragment tracking params are removed, anchors kept" {
+    let o = sh_clean_url("https://example.com/a#utm_source=x&fbclid=y&section-2", sh_options(.Balanced))
+    assert o.cleaned == "https://example.com/a#section-2"
+    let o2 = sh_clean_url("https://example.com/a#section-2", sh_options(.Balanced))
+    assert o2.cleaned == "https://example.com/a#section-2"
+}
+
+test "share ready canonicalizes amazon path" {
+    let o = sh_clean_url("https://www.amazon.com/Some-Product-Name/dp/B08N5WRWNW/ref=sr_1_1?tag=x&psc=1", sh_options(.ShareReady))
+    assert o.cleaned == "https://www.amazon.com/dp/B08N5WRWNW?psc=1"
+}
+
+test "github ref is preserved" {
+    assert sh_t_clean("https://github.com/owner/repo/blob/main/src/a.rs?ref=main&utm_source=x") == "https://github.com/owner/repo/blob/main/src/a.rs?ref=main"
+}
+
+test "checkout functional params preserved" {
+    let raw = "https://shop.example.com/checkout?step=2&coupon=SAVE10&token=tok_1234567890abcdef&email=a%40b.com"
+    let o = sh_clean_url(raw, sh_options(.Balanced))
+    assert o.cleaned == raw
+}
+
+test "google search keeps query and language, strips session telemetry" {
+    assert sh_t_clean("https://www.google.com/search?q=blood+lang&oq=blood&ved=xyz&hl=en") == "https://www.google.com/search?q=blood+lang&hl=en"
+}
+
+test "spotify and reddit share params stripped" {
+    assert sh_t_clean("https://open.spotify.com/track/abc123?si=xyz&utm_source=copy-link") == "https://open.spotify.com/track/abc123"
+    assert sh_t_clean("https://www.reddit.com/r/rust/comments/abc123/title/?utm_source=share&share_id=xyz&rdt=123") == "https://www.reddit.com/r/rust/comments/abc123/title/"
+}
+
+test "x share tokens stripped" {
+    assert sh_t_clean("https://x.com/user/status/1234567890?s=20&t=AbCdEf") == "https://x.com/user/status/1234567890"
+}
+
+test "benign params survive unknown sites" {
+    assert sh_t_clean("https://example.com/blog?author=nikhil&page=2&utm_medium=email") == "https://example.com/blog?author=nikhil&page=2"
+}
+
+test "text cleaning replaces only urls" {
+    let text = "Read https://example.com/a?utm_source=x and https://example.com/b?fbclid=IwAR2xyzabc000000"
+    let o = sh_clean_text(text, sh_options(.Balanced))
+    assert o.changed
+    assert o.urls_found == 2u64
+    assert o.urls_cleaned == 2u64
+    assert o.cleaned == "Read https://example.com/a and https://example.com/b"
+}
+
+test "standalone clipboard text" {
+    let text = "  https://example.com/x?utm_source=news&id=9  "
+    let o = sh_clean_text(text, sh_options(.Balanced))
+    assert o.changed
+    assert o.cleaned == "  https://example.com/x?id=9  "
+}
+
+test "invalid url is reported not crashed" {
+    let o = sh_clean_url("not a url at all", sh_options(.Balanced))
+    assert !o.valid
+    assert !o.changed
+    assert o.cleaned == "not a url at all"
+}
+
+test "mixed real world url with many trackers" {
+    let raw = "https://www.example.com/articles/cool?utm_source=news&utm_medium=email&fbclid=IwAR0abc&gclid=Cj0KCQ&mc_cid=abc&mc_eid=def&id=42&lang=en#utm_campaign=x"
+    assert sh_t_clean(raw) == "https://www.example.com/articles/cool?id=42&lang=en"
+}
+
+test "previews never split UTF-8" {
+    let p = sh_preview("https://example.com/日本語のページ?utm_source=x", 26u64)
+    assert p.ends_with("…")
+    assert sh_codepoint_len(p) > 4u64
+    assert sh_preview("short", 20u64) == "short"
+}

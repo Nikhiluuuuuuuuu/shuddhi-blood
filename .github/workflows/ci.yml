@@ -1,0 +1,85 @@
+# Continuous integration for Shuddhi in Blood: check + tests everywhere,
+# release CLI binaries for Linux, macOS and Windows, plus URLBench parity on
+# Linux. Pure Blood std — no UI libraries, no network access at runtime.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+      - name: Install Blood 0.0.30
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh | sh -s -- --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check and test
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check
+          blood test
+      - name: Build CLI and run URLBench parity
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          mkdir -p dist
+          blood build --release shuddhi.main -o dist/shuddhi
+          ls -lh dist/shuddhi
+          ./dist/shuddhi bench --corpus data/urlbench_10773.json --iter 3
+          ./dist/shuddhi bench --corpus data/url_corpus.json --iter 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shuddhi-linux-x64
+          path: dist/shuddhi
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.30
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh | sh -s -- --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, test and build CLI
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check
+          blood test
+          mkdir -p dist
+          blood build --release shuddhi.main -o dist/shuddhi-macos
+          ls -lh dist/shuddhi-macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shuddhi-macos
+          path: dist/shuddhi-macos
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.30
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.ps1" -OutFile "$env:TEMP\install-blood.ps1"
+          & "$env:TEMP\install-blood.ps1" -Version 0.0.30
+          $bin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          if (Test-Path $bin) { $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+      - name: Check, test and build CLI
+        shell: pwsh
+        run: |
+          blood check
+          blood test
+          mkdir dist -Force | Out-Null
+          blood build --release shuddhi.main -o dist/shuddhi-windows-x64.exe
+          Get-Item dist/shuddhi-windows-x64.exe | Format-List Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shuddhi-windows-x64
+          path: dist/shuddhi-windows-x64.exe

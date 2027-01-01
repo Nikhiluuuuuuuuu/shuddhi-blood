@@ -1,0 +1,44 @@
+namespace shuddhi
+
+test "strips zero width and bidi watermarks" {
+    let (clean, n) = sh_strip_invisible("https://example.com/p\u{200B}ath\u{FEFF}?utm_source=x\u{202E}")
+    assert n == 3u64
+    assert clean == "https://example.com/path?utm_source=x"
+    let (same, z) = sh_strip_invisible("https://example.com/plain")
+    assert z == 0u64
+    assert same == "https://example.com/plain"
+    assert sh_has_invisible("a\u{200D}b")
+    assert !sh_has_invisible("a b")
+}
+
+test "homograph detection flags punycode and mixed scripts" {
+    assert sh_inspect_host_homograph("example.com") is .None
+    let .Some(w1) = sh_inspect_host_homograph("xn--80ak6aa92e.com") else { assert false; return }
+    assert w1.kind == "punycode"
+    let .Some(w2) = sh_inspect_host_homograph("аpple.com") else { assert false; return }
+    assert w2.kind == "homograph"
+    assert sh_inspect_host_homograph("münchen.de") is .None
+}
+
+test "scans urls inside text" {
+    let text = "see https://example.com/a?utm_source=x, and (http://foo.test/b). Also <https://bar.test/c>!"
+    let spans = sh_scan_http_urls(text)
+    assert spans.len() == 3u64
+    assert text[spans[0].start..spans[0].end] == "https://example.com/a?utm_source=x"
+    assert text[spans[1].start..spans[1].end] == "http://foo.test/b"
+    assert text[spans[2].start..spans[2].end] == "https://bar.test/c"
+}
+
+test "standalone url extraction" {
+    let .Some(sp) = sh_extract_standalone_url("  <https://example.com/x?utm_source=a>  ") else { assert false; return }
+    let t = "  <https://example.com/x?utm_source=a>  "
+    assert t[sp.start..sp.end] == "https://example.com/x?utm_source=a"
+    assert sh_extract_standalone_url("hello https://example.com") is .None
+}
+
+test "replace spans" {
+    let text = "a https://x.test/?utm_source=1 b https://y.test/?fbclid=2 c"
+    let spans = sh_scan_http_urls(text)
+    let reps: Vec<str> = ["https://x.test/", "https://y.test/"]
+    assert sh_replace_spans(text, spans, reps) == "a https://x.test/ b https://y.test/ c"
+}

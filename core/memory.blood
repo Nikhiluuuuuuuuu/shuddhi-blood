@@ -1,0 +1,92 @@
+/// On-device learning memory: per-host parameter decisions and stats.
+namespace shuddhi
+
+/// A learned decision for one `(host, key)` pair.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Allow,
+    Strip,
+}
+
+/// In-memory learning cache plus counters that the CLI persists.
+pub struct Memory {
+    pub entries: Map<str, Verdict>
+    pub cleaned_total: u64
+    pub params_removed: u64
+    pub bytes_saved: u64
+}
+
+/// Fresh empty memory.
+pub fn sh_memory_new() -> Memory {
+    Memory {
+        entries: Map.new<str, Verdict>()
+        cleaned_total: 0u64
+        params_removed: 0u64
+        bytes_saved: 0u64
+    }
+}
+
+/// Composite memory key (`host|param`).
+pub fn sh_memory_key(host: str, key: str) -> str {
+    "${host}|${key}"
+}
+
+/// Looks up a learned verdict for a host and parameter key.
+pub fn sh_memory_lookup(m: view Memory, host: str, key: str) -> Option<Verdict> {
+    let k: str = sh_memory_key(host, key)
+    if m.entries.lookup(k) is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Records a learned verdict.
+pub fn sh_memory_set(mut m: Memory, host: str, key: str, v: Verdict) {
+    let k: str = sh_memory_key(host, key)
+    if v is .Allow {
+        m.entries.insert(move k, .Allow)
+    } else {
+        m.entries.insert(move k, .Strip)
+    }
+}
+
+/// Serializes memory to a stable line format:
+/// `allow<TAB>host<TAB>key` / `strip<TAB>host<TAB>key`.
+pub fn sh_memory_serialize(m: view Memory) -> str {
+    let out: str = "# shuddhi memory v1\n"
+    for k in m.entries.keys_view() {
+        let v: Verdict = m.entries.get(k) ?? .Allow
+        let tag: str = if v is .Allow { "allow" } else { "strip" }
+        let bar: Option<u64> = sh_find_from(k, "|", 0u64)
+        if bar is .Some(at) {
+            let host: str = k[0u64..at]
+            let key: str = k[at + 1u64..k.len()]
+            out.push("${tag}\t${host}\t${key}\n")
+        }
+    }
+    out
+}
+
+/// Parses the line format, ignoring comments and malformed rows.
+pub fn sh_memory_parse(text: str) -> Memory {
+    let m: Memory = sh_memory_new()
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.len() == 0u64 || t.byte(0u64) == 35u8 {
+            continue
+        }
+        let cols: Vec<str> = t.split("\t")
+        if cols.len() < 3u64 {
+            continue
+        }
+        let tag: str = cols[0]
+        let host: str = sh_ascii_lower(cols[1])
+        let key: str = sh_ascii_lower(cols[2])
+        if tag == "allow" {
+            sh_memory_set(mut m, host, key, .Allow)
+        } else if tag == "strip" {
+            sh_memory_set(mut m, host, key, .Strip)
+        }
+    }
+    m
+}
